@@ -734,6 +734,33 @@ function focusPage(page, query) {
   }
 }
 
+function focusTable(slice: EvidenceSlice, query: string) {
+  if (slice.title === 'Untrusted text') return
+  const identifiers: string[] = (
+    query.match(/\b[a-z]{1,10}-\d+\b/gi) || []
+  ).map((id) => id.toLowerCase())
+  if (!identifiers.length) return
+  const [header, ...rows] = slice.content.split(/\r?\n/)
+  if (!header?.includes('|')) return
+  const matchingRows = rows.filter((row) => {
+    const rowIdentifiers: string[] =
+      row.match(/\b[a-z]{1,10}-\d+\b/gi) || []
+    return rowIdentifiers.some((id) => identifiers.includes(id.toLowerCase()))
+  })
+  if (!matchingRows.length) return
+  const selected = []
+  for (const row of matchingRows) {
+    if ([header, ...selected, row].join('\n').length > 440) break
+    selected.push(row)
+  }
+  if (!selected.length) return
+  return {
+    kind: 'table',
+    title: slice.title,
+    content: [header, ...selected].join('\n'),
+  }
+}
+
 export function focus(
   doc: ExtractedDocument,
   query: string,
@@ -743,6 +770,10 @@ export function focus(
   const first = doc.slices.find((s) => s.slice_id === view.outline[0].slice_id)
   if (!first) return view
   if (!doc.catalog) {
+    if (first.kind === 'table') {
+      const item = focusTable(first, query)
+      if (item) return prepend(doc, view, item)
+    }
     // Select excerpts from the actual supplied page, never from a
     // similarly titled snapshot. Keep its URL, slice IDs and warnings.
     if (

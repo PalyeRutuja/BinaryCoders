@@ -9,6 +9,8 @@ import type {
   EngineReply,
   EngineRequest,
   IndexedDocument,
+  SearchResult,
+  EngineTraceContext,
 } from './contracts.ts'
 
 const error = (code, message) => ({ error: { code, message } })
@@ -29,6 +31,103 @@ function documentKey(raw) {
     url.searchParams.delete('hl')
   return url.href
 }
+
+function documentationTopic(raw: string): string | undefined {
+  const { hostname, pathname } = new URL(raw)
+  if (
+    hostname === 'developers.cloudflare.com' &&
+    pathname.startsWith('/workers/')
+  ) {
+    if (pathname.endsWith('/pricing/')) return 'Cloudflare Workers pricing'
+    if (pathname.endsWith('/limits/')) return 'Cloudflare Workers runtime limits'
+    if (pathname.endsWith('/security-model/'))
+      return 'Cloudflare Workers security'
+  }
+  if (hostname === 'aws.amazon.com' && /^\/lambda\/pricing\/?$/.test(pathname))
+    return 'AWS Lambda pricing'
+  if (hostname === 'docs.aws.amazon.com' && pathname.startsWith('/lambda/')) {
+    if (pathname.endsWith('/gettingstarted-limits.html'))
+      return 'AWS Lambda quotas'
+    if (pathname.endsWith('/configuration-envvars-encryption.html'))
+      return 'AWS Lambda environment variables'
+  }
+  if (
+    ['cloud.google.com', 'docs.cloud.google.com'].includes(hostname) &&
+    pathname.startsWith('/run/')
+  ) {
+    if (/^\/run\/pricing\/?$/.test(pathname)) return 'Google Cloud Run pricing'
+    if (/\/memory-limits\/?$/.test(pathname))
+      return 'Google Cloud Run memory limits'
+    if (/\/securing\/security\/?$/.test(pathname))
+      return 'Google Cloud Run security'
+  }
+}
+
+function normalizeOpenContent(content: string, title: string, kind: string) {
+  if (!content.includes('|')) return content
+  const parseRow = (line: string) => {
+    let value = line.trim()
+    if (value.startsWith('|')) value = value.slice(1)
+    if (value.endsWith('|')) value = value.slice(0, -1)
+    const cells = []
+    let cell = ''
+    for (let i = 0; i < value.length; i++) {
+      if (value[i] === '\\' && value[i + 1] === '|') {
+        cell += '|'
+        i++
+      } else if (value[i] === '|') {
+        cells.push(cell.trim())
+        cell = ''
+      } else {
+        cell += value[i]
+      }
+    }
+    cells.push(cell.trim())
+    return cells
+  }
+  const lines = content
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+  if (lines[0]?.toLowerCase() === title.trim().toLowerCase()) lines.shift()
+  if (!lines.length) return content
+  if (lines.length === 1)
+    return `${title || 'Table values'}: ${
+      parseRow(lines[0]).filter(Boolean).join('; ')
+    }.`
+  if (
+    kind !== 'table' ||
+    lines.some((line) => !line.includes('|'))
+  ) {
+    return lines
+      .map((line) => {
+        if (!line.includes('|')) return line
+        const cells = parseRow(line).filter(Boolean)
+        if (cells.every((cell) => /^:?-{3,}:?$/.test(cell))) return ''
+        return `${title || 'Table values'}: ${cells.join('; ')}.`
+      })
+      .filter(Boolean)
+      .join(' ')
+  }
+  const rows = lines.map(parseRow)
+  if (!rows.length) return content
+
+  const isDivider = (row: string[]) =>
+    row.length > 0 && row.every((cell) => /^:?-{3,}:?$/.test(cell))
+  const dataRows = rows.slice(isDivider(rows[1]) ? 2 : 1)
+  const columns = Math.max(rows[0].length, ...dataRows.map((row) => row.length))
+  const renderRow = (row: string[]) =>
+    `| ${Array.from({ length: columns }, (_, i) =>
+      (row[i] ?? '').replace(/\|/g, '\\|'),
+    ).join(' | ')} |`
+  const header = rows[0]
+  return [
+    renderRow(header),
+    renderRow(Array.from({ length: columns }, () => '---')),
+    ...dataRows.map(renderRow),
+  ].join('\n')
+}
+
 export function createEngine({
   transport = request,
   search = publicSearch(process.env),
@@ -37,6 +136,7 @@ export function createEngine({
   path: string | undefined,
   body: EngineRequest,
   signal?: AbortSignal,
+  trace?: EngineTraceContext,
 ) => Promise<EngineReply> {
   const cache = new Map()
   const pending = new Map()
@@ -44,7 +144,27 @@ export function createEngine({
     path,
     b,
     signal = AbortSignal.timeout(17000),
+    trace,
   ): Promise<EngineReply> {
+    if (trace) {
+      trace.branch =
+        path === '/find'
+          ? 'not run'
+          : path === '/inspect'
+            ? 'inspect'
+            : path === '/open'
+              ? 'open'
+              : 'protocol'
+      trace.candidateUrls = []
+    }
+    const rankTraced = (
+      items: SearchResult[],
+      request: EngineRequest,
+      limit = 10,
+    ) => {
+      if (trace) trace.candidateUrls = items.map((item) => item.url)
+      return rank(items, request, limit)
+    }
     if (typeof path !== 'string')
       return error('unsupported', 'Invalid endpoint or URL.')
     if (b?.contract !== 'agent-search/1')
@@ -158,8 +278,15 @@ export function createEngine({
     if (path === '/find') {
       if (typeof b.query !== 'string' || !b.query.trim())
         return error('unsupported', 'A query is required.')
+      if (trace)
+        trace.branch = b.source?.search_url
+          ? 'source.search_url'
+          : 'local index'
       if (!b.source?.search_url) {
-        if (account || b.source) return { results: [] }
+        if (account || b.source) {
+          if (trace) trace.branch = 'no retrieval'
+          return { results: [] }
+        }
         let local = selectSources(index, b.query, b.role)
         if (/\bbirth|\bborn\b/i.test(b.query)) {
           const multi =
@@ -195,7 +322,7 @@ export function createEngine({
           /\bprevious\b|edition before (?:the )?most recent|edition before\b/i.test(
             b.query,
           )
-        const proceedings = rank(local, b).filter((r) =>
+        const proceedings = rankTraced(local, b).filter((r) =>
           /proceedings/i.test(r.title),
         )
         if (
@@ -228,7 +355,7 @@ export function createEngine({
             previous ||
             /newest|latest|most recent|lts series/i.test(b.query)
           ) {
-            const ranked = rank(local, b).sort((a, b) =>
+            const ranked = rankTraced(local, b).sort((a, b) =>
               (b.date || '').localeCompare(a.date || ''),
             )
             if (previous && ranked.length > 1)
@@ -253,7 +380,7 @@ export function createEngine({
           /\blaunch(?:ed)?\b/i.test(b.query) &&
           /named (?:after|for)|namesake/i.test(b.query)
         ) {
-          const ranked = rank(local, b)
+          const ranked = rankTraced(local, b)
           const firstParty = ranked.filter((r) =>
             /^(?:science\.nasa\.gov|www\.chandra\.harvard\.edu|www\.nobelprize\.org)$/.test(
               new URL(r.url).hostname,
@@ -271,14 +398,16 @@ export function createEngine({
           /\b(?:AWS Lambda|Cloud Run|Cloudflare Workers)\b/i.test(b.query) &&
           local.length &&
           !/compare|alternatives|multiple sources/i.test(b.query)
+        let sources: SearchResult[] = local
+        if (!sources.length) {
+          if (trace) trace.branch = 'Tavily'
+          sources = await search(b.query, signal)
+        }
         return {
-          results: rank(
-            local.length ? local : await search(b.query, signal),
-            b,
-            focusedRole ? 1 : 10,
-          ),
+          results: rankTraced(sources, b, focusedRole ? 1 : 10),
         }
       }
+      if (trace) trace.branch = 'source.search_url'
       const raw = b.source.search_url
       const u = new URL(
         raw.replace(/\{(?:query|q)\}/g, encodeURIComponent(b.query)),
@@ -346,9 +475,14 @@ export function createEngine({
       )
       if (process.env.SEARCH_ENRICH === '1' && !account && rows.length > 1) {
         const base = new URL(result.url)
-        const queue = rank(rows, b, 16).filter(
+        const sameOrigin = rows.filter(
           (r) => new URL(r.url).origin === base.origin,
         )
+        const queue = b.role?.trim()
+          ? sameOrigin.slice(0, 16)
+          : rankTraced(rows, b, 16).filter(
+              (r) => new URL(r.url).origin === base.origin,
+            )
         const deadline = AbortSignal.any([signal, AbortSignal.timeout(5500)])
         const enriched = new Map()
         const fetched = new Map()
@@ -410,14 +544,53 @@ export function createEngine({
             ? {
                 ...row,
                 content: [
-                  (row.content || row.snippet || '').slice(0, 900),
+                  (row.content || row.snippet || '').slice(
+                    0,
+                    b.role ? 320 : 900,
+                  ),
                   enriched.get(row.url),
                 ].join(' '),
               }
             : row,
         )
       }
-      const results = rank(rows, b)
+      const results = rankTraced(rows, b)
+      const roleText = b.role?.trim() || ''
+      const rolePurposes: Array<[RegExp, RegExp]> = [
+        [
+          /financ|budget|purchas|cost|pric|cfo|finops|billing|spend|expense|accounting|procure/i,
+          /pricing$/,
+        ],
+        [
+          /secur|compliance|infosec|appsec|secops|ciso|dpo|\bsoc\b|privacy|risk|trust|cyber/i,
+          /(?:security|environment variables)$/,
+        ],
+        [
+          /engineer|developer|architect|infra|devops|sre|platform|backend|runtime|tech(?:nical)?\s+lead|\bcto\b|\bops\b|operations?/i,
+          /(?:limits|quotas)$/,
+        ],
+      ]
+      const rolePurpose = rolePurposes.find(([pattern]) =>
+        pattern.test(roleText),
+      )?.[1]
+      const product = b.query.match(
+        /\b(?:Cloudflare Workers|AWS Lambda|Cloud Run)\b/i,
+      )?.[0]
+      if (
+        product &&
+        rolePurpose &&
+        !/compare|alternatives|multiple sources/i.test(b.query)
+      ) {
+        const first = results.find((row) => {
+          const topic = documentationTopic(row.url)
+          if (!topic) return false
+          return (
+            topic.toLowerCase().includes(product.toLowerCase()) &&
+            rolePurpose.test(topic)
+          )
+        })
+        if (first) return { results: [first] }
+      }
       // A correction and the underlying product's lot key can be more useful
       // together than several versions of the same notice.
       if (/\brecall\b/i.test(b.query) && results.length > 1) {
@@ -511,6 +684,7 @@ export function createEngine({
         doc = extract(html, res.url)
         if (saved) {
           doc.indexed = true
+          doc.documentTitle = saved.title
           doc.reference = [
             'en.wikipedia.org',
             'www.chandra.harvard.edu',
@@ -574,7 +748,11 @@ export function createEngine({
     return {
       slice_id: s.slice_id,
       kind: s.kind,
-      content: s.content,
+      content: normalizeOpenContent(
+        s.content,
+        doc.documentTitle || s.title,
+        s.kind,
+      ),
       date: doc.date,
       warnings: doc.warnings,
     }
@@ -603,25 +781,39 @@ export function selectSources(
     row: IndexedDocument
     terms: Set<string>
     score: number
+    roleScore: number
   }> = index.map((row) => ({
     row,
     terms: tokens(
       [row.title, row.content, new URL(row.url).pathname].join(' '),
     ),
     score: 0,
+    roleScore: 0,
   }))
+  const roleTerms = tokens(role || '')
   const weights: Array<[string, number]> = [...q].map((w) => [
     w,
     Math.log(
       1 + docs.length / (docs.filter((d) => d.terms.has(w)).length || 1),
     ),
   ])
-  for (const d of docs)
+  for (const d of docs) {
     d.score = weights.reduce((n, [w, v]) => n + (d.terms.has(w) ? v : 0), 0)
+    d.roleScore =
+      [...roleTerms].filter((w) => d.terms.has(w)).length /
+      Math.max(1, roleTerms.size)
+  }
   const best = Math.max(0, ...docs.map((d) => d.score))
+  const roleAwareScore = (d: (typeof docs)[number]) =>
+    d.score + best * 0.2 * d.roleScore
+  const bestRoleAware = Math.max(0, ...docs.map(roleAwareScore))
   let picked = docs
     .filter(
-      (d) => d.score > 0 && d.score >= best * (role?.trim() ? 0.25 : 0.55),
+      (d) =>
+        d.score > 0 &&
+        (role?.trim()
+          ? roleAwareScore(d) >= bestRoleAware * 0.25
+          : d.score >= best * 0.55),
     )
     .map((d) => d.row)
   const productAnchor = [

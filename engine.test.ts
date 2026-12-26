@@ -76,6 +76,78 @@ test('table headers, chart labels, dates and linked evidence survive', () => {
   assert.ok(doc.slices.some((s) => s.kind === 'chart'))
   assert.match(doc.slices.at(-1).content, /fixture.example\/changes/)
 })
+test('open formats table evidence as Markdown and removes pipes from a lone row', async () => {
+  const tableUrl = 'https://fixture.example/table'
+  const run = createEngine({
+    index: [
+      {
+        url: tableUrl,
+        title: 'Rates',
+        html: '<main><h1>Rates</h1><table><tr><th>Unit</th><th>Cost</th></tr><tr><td>kg</td><td>5</td></tr></table></main>',
+      },
+      {
+        url: 'https://fixture.example/single-row',
+        title: 'Single-row values',
+        html: '<main><h1>Values</h1><table><tr><td>Rate</td><td>5 kg</td></tr></table></main>',
+      },
+      {
+        url: 'https://fixture.example/memory',
+        title: 'Memory limits',
+        html:
+          '<main><h1>Memory limits</h1>' +
+          '<p>8 vCPU | 4 to 32 GiB</p>' +
+          '<p>The maximum amount of memory you can configure is 32 GiB.</p></main>',
+      },
+    ],
+  })
+  const { outline } = await run('/inspect', {
+    contract: 'agent-search/1',
+    url: tableUrl,
+    query: 'Rates',
+  })
+  const table = await run('/open', {
+    contract: 'agent-search/1',
+    url: tableUrl,
+    slice_id: outline[0].slice_id,
+  })
+  assert.equal(
+    table.content,
+    '| Unit | Cost |\n| --- | --- |\n| kg | 5 |',
+  )
+
+  const singleUrl = 'https://fixture.example/single-row'
+  const singleOutline = await run('/inspect', {
+    contract: 'agent-search/1',
+    url: singleUrl,
+    query: 'Values',
+  })
+  const single = await run('/open', {
+    contract: 'agent-search/1',
+    url: singleUrl,
+    slice_id: singleOutline.outline[0].slice_id,
+  })
+  assert.equal(single.content, 'Single-row values: Rate; 5 kg.')
+  assert.doesNotMatch(single.content, /\|/)
+
+  const memoryUrl = 'https://fixture.example/memory'
+  const memoryOutline = await run('/inspect', {
+    contract: 'agent-search/1',
+    url: memoryUrl,
+    query: 'Memory limits',
+  })
+  const memory = await run('/open', {
+    contract: 'agent-search/1',
+    url: memoryUrl,
+    slice_id: memoryOutline.outline[0].slice_id,
+  })
+  assert.equal(memory.kind, 'section')
+  assert.equal(
+    memory.content,
+    'Memory limits: 8 vCPU; 4 to 32 GiB. ' +
+      'The maximum amount of memory you can configure is 32 GiB.',
+  )
+  assert.doesNotMatch(memory.content, /\|/)
+})
 test('long source keeps relevant slice within response budget', () => {
   const doc = extract(
     Array.from(
