@@ -1,0 +1,14 @@
+[
+  {
+    "title": "River freight operating guide",
+    "url": "https://manual.example/freight",
+    "content": "Freight cutoff and departure schedule",
+    "html": "<main><h1>River freight</h1><p>Use the cargo desk for freight bookings.</p><h2>Booking cutoff</h2><p>Book at least 45 minutes before departure.</p><h2>Departures</h2><table><tr><th>Day</th><th>Departure</th></tr><tr><td>Monday</td><td>08:30</td></tr></table><p>See <a href=\"/exceptions\">service exceptions</a>.</p></main>"
+  },
+  {
+    "title": "River freight service exceptions",
+    "url": "https://manual.example/exceptions",
+    "content": "Freight holiday departures",
+    "html": "<h2>Holiday schedule</h2><p>There is no freight service on public holidays.</p>"
+  }
+]

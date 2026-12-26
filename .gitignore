@@ -1,0 +1,11 @@
+.local/
+.env*
+!.env.example
+node_modules/
+*.log
+*.key
+*.pem
+.codex/
+.produck/
+playwright-report/
+test-results/

@@ -1,0 +1,29 @@
+{
+  "name": "binary-engine-search",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "tsx server.ts",
+    "test": "tsx --test --test-concurrency=1 engine.test.ts hard.test.ts mixed.test.ts offline.test.ts practice.test.ts retrieval.test.ts variants.test.ts",
+    "typecheck": "tsc --noEmit",
+    "setup": "tsx setup.ts",
+    "build:index": "tsx build-index.ts",
+    "evidence-check": "tsx evidence-check.ts",
+    "rehearse": "tsx rehearse.ts"
+  },
+  "dependencies": {
+    "cheerio": "^1.2.0",
+    "ipaddr.js": "^2.5.0",
+    "pdfjs-dist": "^6.5.438",
+    "playwright-core": "^1.66.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.3",
+    "prettier": "^3.10.3",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3"
+  }
+}
