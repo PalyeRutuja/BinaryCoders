@@ -1,4 +1,10 @@
-import type { EngineReply, SearchResult } from './types.ts'
+import type {
+  EngineReply,
+  ResearchResponse,
+  SearchResult,
+  ServiceHealth,
+  SessionUsage,
+} from './types.ts'
 import { API_BASE, CONTRACT, CACHE_TTL_MS, REQUEST_TIMEOUT_MS } from './config.ts'
 
 export interface SearchError {
@@ -23,6 +29,42 @@ export class SearchService {
     return `${role}\u0000${query}`
   }
 
+  private async post<T>(
+    path: string,
+    body: Record<string, unknown>,
+    timeoutMs = REQUEST_TIMEOUT_MS,
+  ): Promise<T> {
+    const controller = new AbortController()
+    const deadline = setTimeout(() => controller.abort(), timeoutMs)
+
+    try {
+      const response = await fetch(`${this.base}${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      })
+      const data = (await response.json()) as T & EngineReply
+
+      if (!response.ok || data.error) {
+        throw new Error(
+          data.error?.message || `Request failed (${response.status})`,
+        )
+      }
+      return data
+    } catch (err: unknown) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw new Error('Request timed out. Try again.')
+      }
+      if (err instanceof TypeError && err.message === 'Failed to fetch') {
+        throw new Error('Backend is unreachable. Is the search server running?')
+      }
+      throw err instanceof Error ? err : new Error(String(err))
+    } finally {
+      clearTimeout(deadline)
+    }
+  }
+
   async search(
     query: string,
     role: string,
@@ -33,47 +75,68 @@ export class SearchService {
       return { results: cached.data.results ?? [], latencyMs: 0, fromCache: true }
     }
 
-    const controller = new AbortController()
-    const deadline = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
     const start = performance.now()
+    const data = await this.post<EngineReply>('/find', {
+      contract: CONTRACT,
+      query,
+      role,
+    })
+    const results = data.results ?? []
+    const latencyMs = Math.round(performance.now() - start)
 
-    try {
-      const res = await fetch(`${this.base}/find`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contract: CONTRACT,
-          query,
-          role,
-        }),
-        signal: controller.signal,
-      })
+    this.cache.set(key, { data, expires: Date.now() + CACHE_TTL_MS })
 
-      const data: EngineReply = await res.json()
+    return { results, latencyMs, fromCache: false }
+  }
 
-      if (data.error) {
-        throw new Error(data.error.message || 'Request failed')
-      }
+  async inspect(url: string, query: string): Promise<EngineReply> {
+    return this.post<EngineReply>('/inspect', {
+      contract: CONTRACT,
+      url,
+      query,
+    })
+  }
 
-      const results: SearchResult[] = data.results ?? []
-      const latencyMs = Math.round(performance.now() - start)
+  async open(url: string, sliceId: string): Promise<EngineReply> {
+    return this.post<EngineReply>('/open', {
+      contract: CONTRACT,
+      url,
+      slice_id: sliceId,
+    })
+  }
 
-      this.cache.set(key, { data, expires: Date.now() + CACHE_TTL_MS })
+  async research(
+    query: string,
+    mode: 'web' | 'local-index',
+    role: string,
+    provider?: string,
+    forceRefresh = false,
+  ): Promise<ResearchResponse> {
+    return this.post<ResearchResponse>(
+      '/research',
+      { query, mode, role, forceRefresh, ...(provider ? { provider } : {}) },
+      90000,
+    )
+  }
 
-      return { results, latencyMs, fromCache: false }
-    } catch (err: unknown) {
-      clearTimeout(deadline)
-      if (err instanceof Error && err.name === 'AbortError') {
-        throw new Error('Request timed out. Try again.')
-      }
-      if (err instanceof TypeError && err.message === 'Failed to fetch') {
-        throw new Error('Backend is unreachable. Is the search server running?')
-      }
-      if (err instanceof Error && err.message.startsWith('Request failed')) {
-        throw new Error(err.message)
-      }
-      throw err instanceof Error ? err : new Error(String(err))
-    }
+  async health(): Promise<ServiceHealth> {
+    const response = await fetch(`${this.base}/health`, {
+      cache: 'no-store',
+    })
+    const data = (await response.json()) as ServiceHealth
+    if (!response.ok)
+      throw new Error(`Health request failed (${response.status}).`)
+    return data
+  }
+
+  async usage(): Promise<SessionUsage> {
+    const response = await fetch(`${this.base}/usage`, {
+      cache: 'no-store',
+    })
+    const data = (await response.json()) as SessionUsage
+    if (!response.ok)
+      throw new Error(`Usage request failed (${response.status}).`)
+    return data
   }
 
   clearCache(): void {

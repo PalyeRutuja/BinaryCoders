@@ -1,23 +1,18 @@
 import type {
   Conversation,
   SearchResult,
-  EfficiencyMetrics,
   RoleOption,
+  ResearchResponse,
+  ServiceHealth,
 } from './types.ts'
 import {
   ROLES,
   DEFAULT_ROLE,
   STORAGE_KEY,
   MAX_HISTORY,
-  BASELINE_CONTEXT_TOKENS,
-  PRICE_PER_1K_TOKENS_USD,
   ROLE_COMPARE_ROLES,
 } from './config.ts'
 import { searchService } from './service.ts'
-import {
-  estimateTokensFromResults,
-  formatTokens,
-} from './tokens.ts'
 
 // ---------- DOM ----------
 
@@ -41,6 +36,10 @@ let activePanel: PanelId = null
 let lastQuery = ''
 let lastResults: SearchResult[] = []
 let lastLatency = 0
+let searchError: string | null = null
+let searchDraft = ''
+let serviceHealth: ServiceHealth | null = null
+let serviceHealthError: string | null = null
 
 // ---------- Storage ----------
 
@@ -91,54 +90,6 @@ function activeRoleValue(): string {
   return currentRole
 }
 
-// ---------- Efficiency metrics ----------
-
-function computeMetrics(query: string, results: SearchResult[]): EfficiencyMetrics {
-  const resultsEst = estimateTokensFromResults(results)
-  const baseline = BASELINE_CONTEXT_TOKENS
-  const actualRetrieved = resultsEst.tokens
-  const avoided = Math.max(0, baseline - actualRetrieved)
-  const reductionPercent =
-    baseline > 0 ? Math.round((avoided / baseline) * 100) : 0
-  const costAvoided = (avoided / 1000) * PRICE_PER_1K_TOKENS_USD
-
-  return {
-    queryLength: query.length,
-    resultCount: results.length,
-    estimatedRetrievedTokens: actualRetrieved,
-    baselineTokens: baseline,
-    estimatedAvoidedTokens: avoided,
-    reductionPercent,
-    actualLlmCalls: 0,
-    actualSearchRequests: 1,
-    llmCallsAvoided: 0,
-    estimatedCostAvoidedUsd: costAvoided,
-    pricePer1kTokensUsd: PRICE_PER_1K_TOKENS_USD,
-    tokensAvoidedPerSearch: avoided,
-  }
-}
-
-function metricTooltips(): Record<string, string> {
-  return {
-    estimatedRetrievedTokens:
-      'Estimated tokens of retrieved results (title + snippet + content + URL), using ~4 chars per token. Labelled approximate; not measured by backend.',
-    baselineTokens:
-      'Configurable baseline: tokens of full-index context that a traditional approach would send to an LLM. Set via BASELINE_CONTEXT_TOKENS in config.ts.',
-    estimatedAvoidedTokens:
-      'Baseline minus estimated retrieved tokens. Estimated saving from retrieving only relevant evidence instead of the full index.',
-    reductionPercent:
-      'Estimated avoided tokens divided by baseline, as a percentage.',
-    actualLlmCalls:
-      'Actual LLM API calls made by the engine. This engine does not call an LLM, so this is 0.',
-    actualSearchRequests:
-      'Actual /find requests made to the backend for this search.',
-    llmCallsAvoided:
-      'LLM calls avoided versus the baseline traditional approach. Estimated, not measured.',
-    estimatedCostAvoidedUsd:
-      'Estimated cost avoided = avoided tokens / 1000 × price per 1K tokens (configurable).',
-  }
-}
-
 // ---------- Rendering ----------
 
 function renderRoleSelector(container: HTMLElement): void {
@@ -187,7 +138,8 @@ function renderRoleSelector(container: HTMLElement): void {
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault()
-        doSearch()
+        const searchInput = $('#welcome-search-input') as HTMLTextAreaElement | null
+        if (searchInput) doSearch(searchInput)
       }
     })
   }
@@ -270,13 +222,6 @@ function renderAnalytics(container: HTMLElement): void {
           totalSearches,
       )
     : 0
-  const totalRetrievedTokens = conversations.reduce((sum, c) => {
-    return sum + estimateTokensFromResults(c.results).tokens
-  }, 0)
-  const totalAvoided = Math.max(
-    0,
-    BASELINE_CONTEXT_TOKENS * totalSearches - totalRetrievedTokens,
-  )
 
   const roleCounts: Record<string, number> = {}
   for (const c of conversations) {
@@ -295,17 +240,13 @@ function renderAnalytics(container: HTMLElement): void {
       </div>
       <div class="metric-card">
         <div class="metric-value">${avgLatency} ms</div>
-        <div class="metric-label">Avg search latency</div>
+        <div class="metric-label">Avg retrieval latency</div>
       </div>
-      <div class="metric-card">
-        <div class="metric-value">${formatTokens(totalAvoided)}</div>
-        <div class="metric-label">Est. tokens avoided (session)</div>
-      </div>
-      <div class="metric-card">
-        <div class="metric-value">0</div>
-        <div class="metric-label">Actual LLM API calls</div>
-        <div class="metric-sub">Engine makes no LLM calls</div>
-      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header"><span class="card-title">Research usage</span><span class="efficiency-sub">Current server process only</span></div>
+      <div id="research-usage" class="analytics-grid"><div class="empty">Loading measured usage…</div></div>
     </div>
 
     <div class="card">
@@ -349,6 +290,31 @@ function renderAnalytics(container: HTMLElement): void {
     </div>
   `
 
+  const usagePanel = $('#research-usage', container)
+  void searchService
+    .usage()
+    .then((usage) => {
+      if (!usagePanel) return
+      usagePanel.innerHTML = `
+        <div class="metric-card"><div class="metric-value">${usage.requests}</div><div class="metric-label">LLM requests</div></div>
+        <div class="metric-card"><div class="metric-value">${usage.promptTokens.toLocaleString()}</div><div class="metric-label">Prompt tokens</div></div>
+        <div class="metric-card"><div class="metric-value">${usage.outputTokens.toLocaleString()}</div><div class="metric-label">Output tokens</div></div>
+        <div class="metric-card"><div class="metric-value">${usage.totalTokens.toLocaleString()}</div><div class="metric-label">Total tokens</div></div>
+        <div class="metric-card"><div class="metric-value">${usage.averageTokensPerRequest.toLocaleString()}</div><div class="metric-label">Average tokens / request</div></div>
+        <div class="metric-card"><div class="metric-value">${usage.estimatedCost === null ? 'Unavailable' : `${usage.currency} ${usage.estimatedCost.toFixed(6)}`}</div><div class="metric-label">${usage.estimatedCost === null ? 'Cost (no complete pricing data)' : 'Estimated cost'}</div></div>
+        <div class="metric-card"><div class="metric-value">${usage.averageLatencyMs} ms</div><div class="metric-label">Average model latency</div></div>
+        <div class="metric-card"><div class="metric-value">${usage.searchApiCalls}</div><div class="metric-label">Tavily search calls</div></div>
+        <div class="metric-card"><div class="metric-value">${usage.extractionApiCalls}</div><div class="metric-label">Tavily extraction calls</div></div>
+        <div class="metric-card"><div class="metric-value">${usage.retrievedChunks} / ${usage.selectedChunks}</div><div class="metric-label">Retrieved / sent chunks</div></div>
+        <div class="metric-card"><div class="metric-value">${usage.cacheHits} / ${usage.cacheMisses}</div><div class="metric-label">Cache hits / misses</div></div>
+      `
+    })
+    .catch((error: unknown) => {
+      if (!usagePanel) return
+      const message = error instanceof Error ? error.message : String(error)
+      usagePanel.innerHTML = `<div class="error-box">${escapeHtml(message)}</div>`
+    })
+
   $$('.search-item', container).forEach((el) => {
     el.addEventListener('click', () => {
       const id = el.getAttribute('data-id')!
@@ -365,6 +331,7 @@ function renderAnalytics(container: HTMLElement): void {
 
 function renderWelcome(container: HTMLElement): void {
   const examples = [
+    'Freight cutoff',
     'What is the Cloudflare Workers paid plan?',
     'Compare the technical limits of Cloudflare Workers.',
     'Explain the security model of Cloudflare Workers.',
@@ -374,7 +341,22 @@ function renderWelcome(container: HTMLElement): void {
     <div class="welcome">
       <div class="welcome-badge">Binary Engine Search</div>
       <h1>Search smarter.<br /><span class="welcome-emphasis">Process less.</span></h1>
-      <p class="welcome-sub">Role-aware retrieval over your index. Evidence presented with source citations and efficiency metrics.</p>
+      <p class="welcome-sub">Search your local index or research live web sources with a server-configured Gemini or Groq model.</p>
+
+      <div class="welcome-search">
+        <textarea id="welcome-search-input" class="field-input" rows="3" placeholder="Ask a detailed question..." aria-label="Search query">${searchError ? escapeHtml(searchDraft || lastQuery) : ''}</textarea>
+      </div>
+      <label class="field-label" for="research-provider">LLM provider</label>
+      <select id="research-provider" class="field-input research-provider">${providerOptions()}</select>
+      <div class="research-actions">
+        <button type="button" class="btn-outline" id="welcome-search-btn">Search local index</button>
+        <button type="button" class="btn-primary" data-research-mode="web">Research live web</button>
+        <button type="button" class="btn-outline" data-research-mode="local-index">Research local index</button>
+      </div>
+      <div class="field-hint">Web research requires Tavily and a configured LLM key in the server-side .env file. Keys are never sent to the browser.</div>
+      <div id="service-health-status" class="field-hint" aria-live="polite"></div>
+      <div id="welcome-search-status" class="search-status" aria-live="polite">${searchError ? `Search failed: ${escapeHtml(searchError)}` : ''}</div>
+      <div id="role-selector"></div>
 
       <div class="example-grid">
         ${examples
@@ -386,21 +368,46 @@ function renderWelcome(container: HTMLElement): void {
           .join('')}
       </div>
 
-      <div class="welcome-hint">Press Ctrl+K to start a new search. Enter to submit.</div>
+      <div class="welcome-hint">Choose a role, enter a query, and press Enter or Search.</div>
     </div>
   `
+
+  const roleSelector = $('#role-selector', container)
+  if (roleSelector) renderRoleSelector(roleSelector)
+
+  const input = $('#welcome-search-input', container) as HTMLTextAreaElement | null
+  const button = $('#welcome-search-btn', container) as HTMLButtonElement | null
+  const submit = () => {
+    if (input) void doSearch(input)
+  }
+  input?.addEventListener('input', () => {
+    if (input) searchDraft = input.value
+  })
+  input?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      submit()
+    }
+  })
+  button?.addEventListener('click', submit)
+  $$('.research-actions [data-research-mode]', container).forEach((researchButton) => {
+    researchButton.addEventListener('click', () => {
+      if (input)
+        void doResearch(
+          input,
+          researchButton.getAttribute('data-research-mode') as
+            | 'web'
+            | 'local-index',
+        )
+    })
+  })
 
   $$('.example-chip', container).forEach((el) => {
     el.addEventListener('click', () => {
       const q = el.getAttribute('data-query')!
-      const input = $('#search-input') as HTMLInputElement | null
-      if (input) input.value = q
-      activePanel = 'chat'
-      activeId = null
-      render()
-      setTimeout(() => {
-        doSearch()
-      }, 50)
+      if (!input) return
+      input.value = q
+      submit()
     })
   })
 }
@@ -514,7 +521,9 @@ function renderAnswerPanel(
                 <div class="source-actions">
                   <a href="${escapeHtml(r.url)}" target="_blank" rel="noopener" class="btn-small">Open</a>
                   <button type="button" class="btn-small btn-copy-url" data-url="${escapeHtml(r.url)}">Copy URL</button>
+                  <button type="button" class="btn-small btn-inspect-source" data-url="${escapeHtml(r.url)}">Inspect evidence</button>
                 </div>
+                <div class="source-evidence" aria-live="polite"></div>
               </div>
             </div>
           `,
@@ -562,6 +571,94 @@ function renderAnswerPanel(
     })
   })
 
+  $$('.btn-inspect-source', container).forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const card = (btn as HTMLElement).closest('.source-card')
+      const panel = card?.querySelector('.source-evidence') as HTMLElement | null
+      const url = btn.getAttribute('data-url')
+      if (!panel || !url) return
+
+      btn.setAttribute('aria-busy', 'true')
+      ;(btn as HTMLButtonElement).disabled = true
+      panel.innerHTML = '<div class="evidence-loading">Loading evidence outline…</div>'
+      try {
+        const response = await searchService.inspect(url, query)
+        const warnings = (response.warnings ?? [])
+          .map(
+            (warning) =>
+              `<div class="evidence-warning">${escapeHtml(
+                warning.detail
+                  ? `${warning.code}: ${warning.detail}`
+                  : warning.code,
+              )}</div>`,
+          )
+          .join('')
+        const outline = response.outline ?? []
+        panel.innerHTML = `
+          ${warnings}
+          ${
+            outline.length
+              ? outline
+                  .map(
+                    (item) => `
+                      <div class="evidence-outline-item">
+                        <div class="evidence-outline-title">${escapeHtml(item.title)}</div>
+                        <div class="evidence-outline-meta">${escapeHtml(item.kind)}${item.tokens != null ? ` · ${item.tokens} tokens` : ''}</div>
+                        <button type="button" class="btn-small btn-open-evidence" data-slice-id="${escapeHtml(item.slice_id)}">Open evidence</button>
+                        <div class="evidence-open" aria-live="polite"></div>
+                      </div>
+                    `,
+                  )
+                  .join('')
+              : '<div class="empty">No evidence sections returned.</div>'
+          }
+        `
+
+        $$('.btn-open-evidence', panel).forEach((openButton) => {
+          openButton.addEventListener('click', async () => {
+            const sliceId = openButton.getAttribute('data-slice-id')
+            const item = openButton.closest('.evidence-outline-item')
+            const content = item?.querySelector('.evidence-open') as HTMLElement | null
+            if (!sliceId || !content) return
+
+            ;(openButton as HTMLButtonElement).disabled = true
+            content.textContent = 'Loading evidence…'
+            try {
+              const opened = await searchService.open(url, sliceId)
+              const openWarnings = (opened.warnings ?? [])
+                .map(
+                  (warning) =>
+                    `<div class="evidence-warning">${escapeHtml(
+                      warning.detail
+                        ? `${warning.code}: ${warning.detail}`
+                        : warning.code,
+                    )}</div>`,
+                )
+                .join('')
+              content.innerHTML = `
+                ${openWarnings}
+                <div class="evidence-kind">${escapeHtml(opened.kind || 'Evidence')}</div>
+                <pre>${escapeHtml(opened.content || '')}</pre>
+              `
+            } catch (error) {
+              const message =
+                error instanceof Error ? error.message : String(error)
+              content.innerHTML = `<div class="error-box">${escapeHtml(message)}</div>`
+            } finally {
+              ;(openButton as HTMLButtonElement).disabled = false
+            }
+          })
+        })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        panel.innerHTML = `<div class="error-box">${escapeHtml(message)}</div>`
+      } finally {
+        btn.removeAttribute('aria-busy')
+        ;(btn as HTMLButtonElement).disabled = false
+      }
+    })
+  })
+
   $('#sources-toggle')?.addEventListener('click', () => {
     const toggle = $('#sources-toggle') as HTMLElement | null
     if (!toggle) return
@@ -591,88 +688,161 @@ function renderAnswerPanel(
   })
 }
 
-function renderEfficiency(
-  container: HTMLElement,
-  metrics: EfficiencyMetrics,
-): void {
-  const tooltips = metricTooltips()
-  const beWidth = Math.min(
-    100,
-    Math.round((metrics.estimatedRetrievedTokens / metrics.baselineTokens) * 100),
-  )
+function renderEfficiency(container: HTMLElement): void {
   container.innerHTML = `
     <div class="card">
-      <div class="card-header"><span class="card-title">Efficiency metrics</span><span class="efficiency-sub">This session — estimates labelled</span></div>
-      <div class="metrics-grid">
-        <div class="metric-card">
-          <div class="metric-value">${metrics.estimatedRetrievedTokens}</div>
-          <div class="metric-label">Est. retrieved tokens</div>
-          <div class="metric-hint" title="${escapeHtml(tooltips.estimatedRetrievedTokens)}">info</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-value">${formatTokens(metrics.baselineTokens)}</div>
-          <div class="metric-label">Baseline context tokens</div>
-          <div class="metric-hint" title="${escapeHtml(tooltips.baselineTokens)}">info</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-value">${formatTokens(metrics.estimatedAvoidedTokens)}</div>
-          <div class="metric-label">Est. tokens avoided</div>
-          <div class="metric-hint" title="${escapeHtml(tooltips.estimatedAvoidedTokens)}">info</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-value">${metrics.reductionPercent}%</div>
-          <div class="metric-label">Est. reduction</div>
-          <div class="metric-hint" title="${escapeHtml(tooltips.reductionPercent)}">info</div>
-        </div>
-      </div>
+      <div class="card-header"><span class="card-title">Index retrieval</span></div>
+      <p>Index search returns ranked evidence and does not call an LLM. Use Research web or Research local index to generate a cited answer and record provider token usage.</p>
+    </div>
+  `
+}
 
-      <div class="metrics-grid">
-        <div class="metric-card">
-          <div class="metric-value">${metrics.actualLlmCalls}</div>
-          <div class="metric-label">Actual LLM API calls</div>
-          <div class="metric-hint" title="${escapeHtml(tooltips.actualLlmCalls)}">info</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-value">${metrics.actualSearchRequests}</div>
-          <div class="metric-label">Actual search requests</div>
-          <div class="metric-hint" title="${escapeHtml(tooltips.actualSearchRequests)}">info</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-value">${metrics.llmCallsAvoided}</div>
-          <div class="metric-label">LLM calls avoided (est.)</div>
-          <div class="metric-hint" title="${escapeHtml(tooltips.llmCallsAvoided)}">info</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-value">$${metrics.estimatedCostAvoidedUsd.toFixed(4)}</div>
-          <div class="metric-label">Est. cost avoided (USD)</div>
-          <div class="metric-hint" title="${escapeHtml(tooltips.estimatedCostAvoidedUsd)}">info</div>
-        </div>
-      </div>
+function providerOptions(): string {
+  const configured = serviceHealth?.providers ?? {}
+  const defaultProvider = serviceHealth?.provider || 'server default'
+  const label = (provider: string) => {
+    const info = configured[provider]
+    return info?.configured
+      ? `${provider} — ${info.model}`
+      : `${provider} — not configured`
+  }
+  return `
+    <option value="">Server default (${escapeHtml(defaultProvider)})</option>
+    <option value="gemini" ${configured.gemini?.configured ? '' : 'disabled'}>${escapeHtml(label('gemini'))}</option>
+    <option value="groq" ${configured.groq?.configured ? '' : 'disabled'}>${escapeHtml(label('groq'))}</option>
+  `
+}
 
-      <div class="efficiency-comparison">
-        <div class="efficiency-compare-title">Efficiency comparison</div>
-        <div class="compare-bars">
-          <div class="compare-bar">
-            <div class="compare-label">Traditional approach</div>
-            <div class="compare-bar-track"><div class="compare-bar-fill compare-bar-fill-trad" style="width:100%"></div></div>
-            <div class="compare-value">${formatTokens(metrics.baselineTokens)} tokens</div>
-            <div class="compare-note">Full index sent to LLM</div>
-          </div>
-          <div class="compare-bar">
-            <div class="compare-label">Binary Engine</div>
-            <div class="compare-bar-track"><div class="compare-bar-fill compare-bar-fill-be" style="width:${beWidth}%"></div></div>
-            <div class="compare-value">${formatTokens(metrics.estimatedRetrievedTokens)} tokens</div>
-            <div class="compare-note">Retrieved evidence only</div>
-          </div>
-        </div>
+function renderResearchAnswer(
+  container: HTMLElement,
+  research: ResearchResponse,
+): void {
+  const citationsById = new Map(
+    research.citations.map((citation) => [citation.sourceId, citation]),
+  )
+  const answer = escapeHtml(research.answer)
+    .replace(/\[S(\d+)\]/g, (tag, number: string) => {
+      const citation = citationsById.get(`S${number}`)
+      return citation
+        ? `<a class="inline-citation" href="${escapeHtml(citation.url)}" target="_blank" rel="noopener" title="${escapeHtml(citation.title)}">[S${number}]</a>`
+        : ''
+    })
+    .replace(/\n/g, '<br>')
+  const charts = research.charts.map((chart) => {
+    const width = 620
+    const height = 230
+    const plotHeight = 150
+    const max = Math.max(...chart.values, 1)
+    const gap = 12
+    const barWidth = Math.max(8, (width - 80 - gap * chart.values.length) / chart.values.length)
+    const points = chart.values.map((value, index) => {
+      const x = 55 + index * (barWidth + gap) + barWidth / 2
+      const y = 175 - (Math.max(0, value) / max) * plotHeight
+      return `${x},${y}`
+    })
+    const bars = chart.values.map((value, index) => {
+      const x = 55 + index * (barWidth + gap)
+      const barHeight = Math.max(1, (Math.max(0, value) / max) * plotHeight)
+      const label = chart.labels[index] || ''
+      return `<g><rect x="${x}" y="${175 - barHeight}" width="${barWidth}" height="${barHeight}" rx="3" fill="#6c7cff"><title>${escapeHtml(label)}: ${value} ${escapeHtml(chart.unit)}</title></rect><text x="${x + barWidth / 2}" y="195" text-anchor="middle" class="chart-label">${escapeHtml(label.slice(0, 14))}</text></g>`
+    }).join('')
+    const marks =
+      chart.type === 'line'
+        ? `<polyline points="${points.join(' ')}" fill="none" stroke="#6c7cff" stroke-width="3" />${points.map((point, index) => `<circle cx="${point.split(',')[0]}" cy="${point.split(',')[1]}" r="4" fill="#6c7cff"><title>${escapeHtml(chart.labels[index] || '')}: ${chart.values[index]} ${escapeHtml(chart.unit)}</title></circle><text x="${point.split(',')[0]}" y="195" text-anchor="middle" class="chart-label">${escapeHtml((chart.labels[index] || '').slice(0, 14))}</text>`).join('')}`
+        : bars
+    return `
+      <div class="card research-visual">
+        <div class="card-header"><span class="card-title">${escapeHtml(chart.title)}</span><span class="efficiency-sub">Source ${escapeHtml(chart.sourceId)}</span></div>
+        <svg class="research-chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapeHtml(`${chart.title}: ${chart.yAxisLabel} by ${chart.xAxisLabel}`)}">
+          <line x1="48" y1="25" x2="48" y2="176" stroke="currentColor" opacity=".35" />
+          <line x1="48" y1="176" x2="${width - 12}" y2="176" stroke="currentColor" opacity=".35" />
+          <text x="12" y="22" class="chart-axis">${escapeHtml(chart.yAxisLabel)}</text>
+          ${marks}
+          <text x="${width / 2}" y="${height - 4}" text-anchor="middle" class="chart-axis">${escapeHtml(chart.xAxisLabel)}</text>
+        </svg>
+        <a href="${escapeHtml(chart.sourceUrl)}" target="_blank" rel="noopener">Open source for chart data</a>
       </div>
+    `
+  }).join('')
+  const tables = research.tables.map((table) => `
+    <div class="card research-visual">
+      <div class="card-header"><span class="card-title">${escapeHtml(table.title)}</span><span class="efficiency-sub">Source ${escapeHtml(table.sourceId)}</span></div>
+      <div class="research-table-wrap"><table class="research-table">
+        <thead><tr>${table.headers.map((header) => `<th>${escapeHtml(header)}</th>`).join('')}</tr></thead>
+        <tbody>${table.rows.map((row) => `<tr>${table.headers.map((_, index) => `<td>${escapeHtml(row[index] || '')}</td>`).join('')}</tr>`).join('')}</tbody>
+      </table></div>
+      <a href="${escapeHtml(table.sourceUrl)}" target="_blank" rel="noopener">Open source for table</a>
+    </div>
+  `).join('')
+  const images = research.images.map((image) => `
+    <figure class="research-image">
+      <a href="${escapeHtml(image.sourceUrl)}" target="_blank" rel="noopener"><img src="${escapeHtml(image.url)}" alt="${escapeHtml(image.alt)}" loading="lazy" referrerpolicy="no-referrer" /></a>
+      <figcaption>${escapeHtml(image.alt)} · ${escapeHtml(image.attribution)} · <a href="${escapeHtml(image.sourceUrl)}" target="_blank" rel="noopener">Source ${escapeHtml(image.sourceId)}</a></figcaption>
+    </figure>
+  `).join('')
+  const evidence = research.chunks.map((chunk) => `
+    <details class="research-evidence">
+      <summary>${escapeHtml(chunk.sourceId)} · ${escapeHtml(chunk.title)} — ${escapeHtml(chunk.heading)}</summary>
+      <pre>${escapeHtml(chunk.text)}</pre>
+    </details>
+  `).join('')
+  const usage = research.usage
+    ? `
+      <div class="card research-usage">
+        <div class="card-header"><span class="card-title">Provider usage</span><span class="efficiency-sub">${research.usage.usageIsActual ? 'Provider-reported' : research.usage.tokenCountMethod === 'provider-count-api' ? 'Count API (not billed usage metadata)' : 'Estimated token counts'}</span></div>
+        <div class="metrics-grid">
+          <div class="metric-card"><div class="metric-value">${research.usage.inputTokens.toLocaleString()}</div><div class="metric-label">Prompt tokens</div></div>
+          <div class="metric-card"><div class="metric-value">${research.usage.contextTokens.toLocaleString()}</div><div class="metric-label">Context tokens (approx.)</div></div>
+          <div class="metric-card"><div class="metric-value">${research.usage.systemPromptTokens.toLocaleString()}</div><div class="metric-label">System prompt (approx.)</div></div>
+          <div class="metric-card"><div class="metric-value">${research.usage.outputTokens.toLocaleString()}</div><div class="metric-label">Output tokens</div></div>
+          <div class="metric-card"><div class="metric-value">${research.usage.totalTokens.toLocaleString()}</div><div class="metric-label">Total tokens</div></div>
+          <div class="metric-card"><div class="metric-value">${research.usage.cachedInputTokens.toLocaleString()}</div><div class="metric-label">Cached input tokens</div></div>
+          <div class="metric-card"><div class="metric-value">${research.usage.reasoningTokens.toLocaleString()}</div><div class="metric-label">Reasoning tokens</div></div>
+          <div class="metric-card"><div class="metric-value">${research.usage.latencyMs} ms</div><div class="metric-label">LLM latency</div></div>
+          <div class="metric-card"><div class="metric-value">${research.usage.cost === null ? 'Unavailable' : `${research.usage.cost.isEstimated ? 'Est. ' : ''}${research.usage.cost.currency} ${research.usage.cost.total.toFixed(6)}`}</div><div class="metric-label">LLM cost</div></div>
+        </div>
+        ${research.usage.cost ? `<p class="field-hint">Pricing source: <a href="${escapeHtml(research.usage.cost.pricingSource)}" target="_blank" rel="noopener">${escapeHtml(research.usage.cost.pricingSource)}</a> · Updated ${escapeHtml(research.usage.cost.pricingLastUpdated)}. Estimated token-derived costs are not provider invoices.</p>` : '<p class="field-hint">No matching model pricing is configured, so cost is unavailable.</p>'}
+        <p class="field-hint">Tavily calls: ${research.metrics.searchApiCalls} searches, ${research.metrics.extractionApiCalls} extractions · ${research.metrics.retrievedChunks} chunks retrieved, ${research.metrics.selectedChunks} sent to the model.</p>
+        <p class="field-hint">Provider request: ${escapeHtml(research.usage.requestId)} · ${escapeHtml(research.usage.timestamp)} · token method: ${escapeHtml(research.usage.tokenCountMethod)}</p>
+      </div>
+    `
+    : `<div class="card research-usage"><p>No LLM request was made because no relevant evidence was selected.</p></div>`
 
-      <div class="efficiency-notes">
-        <p><strong>How estimates are calculated.</strong> Token counts use ~4 characters per token (character-based estimate, approximate). Baseline is the configured full-index context size (${formatTokens(BASELINE_CONTEXT_TOKENS)} tokens). Retrieved tokens are estimated from result titles, snippets, content, and URLs. Avoided = baseline − retrieved. The engine makes no LLM calls, so actual LLM API calls = 0 and cost avoided is an estimate based on ${formatTokens(metrics.baselineTokens)} baseline tokens at $${PRICE_PER_1K_TOKENS_USD} per 1K tokens.</p>
-        <p><strong>Not measured by backend:</strong> latency, token counts, LLM calls, and cost figures are frontend estimates labelled as such. The backend returns search results only.</p>
+  container.innerHTML = `
+    <div class="answer-panel research-panel">
+      <div class="answer-header">
+        <span class="answer-title">Research answer</span>
+        <span class="answer-meta">${research.metrics.cacheHit ? '' : research.provider ? `Generated by ${escapeHtml(research.provider)} · ${escapeHtml(research.model || '')}` : 'Evidence retrieval only'}</span>
+        ${research.metrics.cacheHit ? '<button type="button" class="btn-small" id="research-refresh">Refresh from sources</button>' : ''}
+      </div>
+      <div class="answer-body">
+        ${research.warnings.map((warning) => `<div class="evidence-warning">${escapeHtml(warning)}</div>`).join('')}
+        <div class="research-answer-text">${answer}</div>
+        <p class="field-hint">${research.mode === 'web' ? 'Live Tavily web search' : 'Local index'} · query ID ${escapeHtml(research.queryId)}</p>
+        ${research.metrics.cacheHit ? '<p class="field-hint">This result is cached for up to 5 minutes. Usage details below describe the original generation, not a new provider charge.</p>' : ''}
+        <p class="field-hint">Intent: ${escapeHtml(research.understanding.intent)}${research.understanding.entities.length ? ` · entities: ${escapeHtml(research.understanding.entities.join(', '))}` : ''}${research.understanding.dates.length ? ` · dates: ${escapeHtml(research.understanding.dates.join(', '))}` : ''}${research.understanding.locations.length ? ` · locations: ${escapeHtml(research.understanding.locations.join(', '))}` : ''}</p>
+        ${usage}
+        ${charts}
+        ${tables}
+        ${images ? `<div class="research-images">${images}</div>` : ''}
+        <div class="sources-section">
+          <div class="sources-header"><span class="sources-title">Retrieved sources (${research.sources.length})</span></div>
+          <div class="sources-list">${research.sources.map((source) => `
+            <article class="source-card">
+              <div class="source-head"><a href="${escapeHtml(source.url)}" target="_blank" rel="noopener" class="source-title">${escapeHtml(source.title)}</a><span class="result-domain">${escapeHtml(source.domain)}</span></div>
+              <div class="source-meta"><span>${escapeHtml(source.provenance === 'tavily' ? 'Live web' : 'Local index')}</span>${source.publishedDate ? `<span>· ${escapeHtml(source.publishedDate)}</span>` : ''}<span>· ${source.extracted ? 'Page extracted' : 'Search snippet only'}</span></div>
+              <p class="source-snippet">${escapeHtml(source.snippet)}</p>
+            </article>`).join('') || '<div class="empty">No sources returned.</div>'}</div>
+        </div>
+        ${evidence ? `<details class="card"><summary class="card-title">Selected evidence sent to the model (${research.chunks.length} chunks)</summary>${evidence}</details>` : ''}
       </div>
     </div>
   `
+  $('#research-refresh', container)?.addEventListener('click', () => {
+    const input = $('#search-input') as HTMLInputElement | HTMLTextAreaElement | null
+    if (input)
+      void doResearch(input, research.mode, true, research.provider || undefined)
+  })
 }
 
 function renderRoleComparison(container: HTMLElement): void {
@@ -762,17 +932,9 @@ function renderSettings(container: HTMLElement): void {
   container.innerHTML = `
     <div class="card">
       <div class="card-header"><span class="card-title">Settings</span></div>
+      <p>Provider credentials and model names are configured on the server in the project-root .env file. The browser never receives API keys.</p>
+      <p>${serviceHealth ? `Default provider: ${escapeHtml(serviceHealth.provider)} · Tavily: ${serviceHealth.tavilyConfigured ? 'configured' : 'not configured'}` : 'Provider status is unavailable until the backend responds.'}</p>
       <div class="settings-list">
-        <div class="setting-row">
-          <span class="setting-name">Baseline context tokens</span>
-          <input type="number" id="setting-baseline" class="field-input" value="${BASELINE_CONTEXT_TOKENS}" />
-          <span class="setting-desc">Tokens a traditional full-index approach would send. Used for savings estimates.</span>
-        </div>
-        <div class="setting-row">
-          <span class="setting-name">Price per 1K tokens (USD)</span>
-          <input type="number" id="setting-price" class="field-input" step="0.0001" value="${PRICE_PER_1K_TOKENS_USD}" />
-          <span class="setting-desc">Used for estimated cost avoided.</span>
-        </div>
         <div class="setting-row">
           <span class="setting-name">Clear history</span>
           <button type="button" class="btn-danger" id="btn-clear-history">Clear all conversations</button>
@@ -843,21 +1005,34 @@ function downloadBlob(blob: Blob, name: string): void {
 
 // ---------- Search ----------
 
-async function doSearch(): Promise<void> {
-  const input = $('#search-input') as HTMLInputElement | null
+async function doSearch(
+  sourceInput?: HTMLInputElement | HTMLTextAreaElement,
+): Promise<void> {
+  const input =
+    sourceInput ??
+    ($('#search-input') as HTMLInputElement | HTMLTextAreaElement | null)
   if (!input) return
   const query = input.value.trim()
   if (!query) return
+  searchDraft = query
   const role = activeRoleValue()
+  const isWelcomeSearch = input.id === 'welcome-search-input'
+  const button = $(
+    isWelcomeSearch ? '#welcome-search-btn' : '#search-btn',
+  ) as HTMLButtonElement | null
+  const status = $(
+    isWelcomeSearch ? '#welcome-search-status' : '#chat-search-status',
+  )
 
   lastQuery = query
   lastResults = []
   lastLatency = 0
-  activePanel = 'chat'
-  render()
-
-  const activity = $('#agent-activity') as HTMLElement | null
-  if (activity) renderAgentActivity(activity, 'searching', 'Contacting /find')
+  searchError = null
+  if (button) button.disabled = true
+  if (status) {
+    status.className = 'search-status'
+    status.textContent = 'Searching…'
+  }
 
   try {
     const t0 = performance.now()
@@ -879,50 +1054,182 @@ async function doSearch(): Promise<void> {
     conversations.unshift(conv)
     saveConversations()
     activeId = conv.id
-
-    const answer = $('#answer-panel') as HTMLElement | null
-    const eff = $('#efficiency-panel') as HTMLElement | null
-    const act = $('#agent-activity') as HTMLElement | null
-    if (answer) renderAnswerPanel(answer, data.results, query)
-    if (eff) {
-      const metrics = computeMetrics(query, data.results)
-      renderEfficiency(eff, metrics)
-    }
-    if (act) renderAgentActivity(act, 'done', 'Completed')
+    activePanel = 'chat'
+    searchDraft = ''
   } catch (e) {
-    const act = $('#agent-activity') as HTMLElement | null
-    if (act) renderAgentActivity(act, 'done', 'Error')
-    const answer = $('#answer-panel') as HTMLElement | null
-    if (answer) {
-      const msg = e instanceof Error ? e.message : String(e)
-      answer.innerHTML = `
-        <div class="answer-panel">
-          <div class="answer-header"><span class="answer-title">Error</span></div>
-          <div class="answer-body"><div class="error-box">${escapeHtml(msg)}</div></div>
-          <div class="answer-actions"><button type="button" class="btn-outline" id="btn-search-again">Try again</button></div>
-        </div>
-      `
-      $('#btn-search-again')?.addEventListener('click', () => {
-        const inp = $('#search-input') as HTMLInputElement | null
-        if (inp) inp.focus()
-      })
-    }
+    searchError = e instanceof Error ? e.message : String(e)
   } finally {
+    if (button) button.disabled = false
+    render()
+  }
+}
+
+async function doResearch(
+  sourceInput?: HTMLInputElement | HTMLTextAreaElement,
+  mode: 'web' | 'local-index' = 'web',
+  forceRefresh = false,
+  providerOverride?: string,
+): Promise<void> {
+  const input =
+    sourceInput ??
+    ($('#search-input') as HTMLInputElement | HTMLTextAreaElement | null)
+  if (!input) return
+  const query = input.value.trim()
+  if (!query) return
+  searchDraft = query
+  const role = activeRoleValue()
+  const isWelcomeSearch = input.id === 'welcome-search-input'
+  const buttons = isWelcomeSearch
+    ? $$('.research-actions button')
+    : $$('.research-actions button')
+  const status = $(
+    isWelcomeSearch ? '#welcome-search-status' : '#chat-search-status',
+  )
+  const providerSelector = input.closest('#chat-window, #welcome-screen')
+    ?.querySelector<HTMLSelectElement>('#research-provider')
+  const selectedProvider = providerOverride || providerSelector?.value || undefined
+
+  searchError = null
+  buttons.forEach((button) => ((button as HTMLButtonElement).disabled = true))
+  if (status) {
+    status.className = 'search-status'
+    status.textContent =
+      mode === 'web'
+        ? 'Searching Tavily, extracting relevant pages, and generating a cited answer…'
+        : 'Retrieving local evidence and generating a cited answer…'
+  }
+
+  try {
+    const result = await searchService.research(
+      query,
+      mode,
+      role,
+      selectedProvider,
+      forceRefresh,
+    )
+    const sourceResults: SearchResult[] = result.sources.map((source) => ({
+      url: source.url,
+      title: source.title,
+      snippet: source.snippet,
+      date: source.publishedDate,
+      trust: source.score,
+    }))
+    const latency = result.usage?.latencyMs || 0
+    const conversation: Conversation = {
+      id: `conv-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      title: query.slice(0, 60),
+      query,
+      role,
+      results: sourceResults,
+      latencyMs: latency,
+      timestamp: Date.now(),
+      loading: false,
+      error: null,
+      research: result,
+    }
+    conversations.unshift(conversation)
+    saveConversations()
+    activeId = conversation.id
+    activePanel = 'chat'
+    lastQuery = query
+    lastResults = sourceResults
+    lastLatency = latency
+    searchDraft = ''
+  } catch (error) {
+    searchError = error instanceof Error ? error.message : String(error)
+  } finally {
+    buttons.forEach((button) => ((button as HTMLButtonElement).disabled = false))
     render()
   }
 }
 
 // ---------- Chat render ----------
 
+function wireChatSearch(container: HTMLElement): void {
+  const input = $(
+    '#search-input',
+    container,
+  ) as HTMLInputElement | HTMLTextAreaElement | null
+  const btn = $('#search-btn', container) as HTMLButtonElement | null
+  const provider = $('#research-provider', container) as HTMLSelectElement | null
+  if (provider) provider.innerHTML = providerOptions()
+  if (input) {
+    input.addEventListener('input', () => {
+      searchDraft = input.value
+    })
+    input.addEventListener('keydown', (e: KeyboardEvent) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault()
+        void doSearch(input)
+      }
+    })
+  }
+  if (btn) btn.addEventListener('click', () => void doSearch(input ?? undefined))
+  $$('.research-actions [data-research-mode]', container).forEach((button) => {
+    button.addEventListener('click', () => {
+      void doResearch(
+        input ?? undefined,
+        button.getAttribute('data-research-mode') as 'web' | 'local-index',
+      )
+    })
+  })
+}
+
 function renderChat(container: HTMLElement): void {
   const c =
     activeId ? conversations.find((x) => x.id === activeId) : null
   if (!c) {
-    container.innerHTML = ''
+    container.innerHTML = `
+      <div class="new-chat">
+        <div class="welcome-badge">New search</div>
+        <h2>Ask a question</h2>
+        <p class="welcome-sub">Search the index or generate a cited answer from live web evidence.</p>
+        <div class="chat-input-inner">
+          <textarea id="search-input" class="field-input" rows="3" placeholder="Ask a detailed question..." aria-label="Search query">${searchError ? escapeHtml(searchDraft) : ''}</textarea>
+        </div>
+        <label class="field-label" for="research-provider">LLM provider</label>
+        <select id="research-provider" class="field-input research-provider">${providerOptions()}</select>
+        <div class="research-actions">
+          <button type="button" class="btn-outline" id="search-btn">Search local index</button>
+          <button type="button" class="btn-primary" data-research-mode="web">Research live web</button>
+          <button type="button" class="btn-outline" data-research-mode="local-index">Research local index</button>
+        </div>
+        <div id="chat-search-status" class="search-status" aria-live="polite">${searchError ? `Search failed: ${escapeHtml(searchError)}` : ''}</div>
+      </div>
+    `
+    wireChatSearch(container)
     return
   }
 
-  const metrics = computeMetrics(c.query, c.results)
+  if (c.research) {
+    container.innerHTML = `
+      <div class="chat-scroll">
+        <div class="chat-header">
+          <h2>Research: "${escapeHtml(c.query)}"</h2>
+          <p class="chat-meta">Role: ${escapeHtml(c.role)} · ${c.research.sources.length} sources · ${c.research.metrics.selectedChunks} evidence chunks sent</p>
+        </div>
+        <div id="chat-search-status" class="search-status" aria-live="polite">${searchError ? `Research failed: ${escapeHtml(searchError)}` : ''}</div>
+        <div id="research-answer-panel"></div>
+      </div>
+      <div class="chat-input-wrap">
+        <div class="chat-input-inner">
+          <textarea id="search-input" class="field-input" rows="3" placeholder="Ask a detailed question..." aria-label="Research query">${escapeHtml(searchError && searchDraft ? searchDraft : c.query)}</textarea>
+        </div>
+        <label class="field-label" for="research-provider">LLM provider</label>
+        <select id="research-provider" class="field-input research-provider">${providerOptions()}</select>
+        <div class="research-actions">
+          <button type="button" class="btn-outline" id="search-btn">Search local index</button>
+          <button type="button" class="btn-primary" data-research-mode="web">Research live web</button>
+          <button type="button" class="btn-outline" data-research-mode="local-index">Research local index</button>
+        </div>
+      </div>
+      <div class="chat-hint">Enter to search · Shift+Enter for a new line</div>
+    `
+    const answer = $('#research-answer-panel', container)
+    if (answer) renderResearchAnswer(answer, c.research)
+    wireChatSearch(container)
+    return
+  }
 
   container.innerHTML = `
     <div class="chat-scroll">
@@ -931,6 +1238,7 @@ function renderChat(container: HTMLElement): void {
         <p class="chat-meta">Role: ${escapeHtml(c.role)} · ${c.latencyMs} ms · ${c.results.length} result${c.results.length === 1 ? '' : 's'}</p>
       </div>
 
+      <div id="chat-search-status" class="search-status" aria-live="polite">${searchError ? `Search failed: ${escapeHtml(searchError)}` : ''}</div>
       <div class="agent-activity-placeholder" id="agent-activity"></div>
 
       <div id="answer-panel"></div>
@@ -955,7 +1263,7 @@ function renderChat(container: HTMLElement): void {
 
     <div class="chat-input-wrap">
       <div class="chat-input-inner">
-        <input type="text" id="search-input" class="field-input" placeholder="Ask a question..." value="${escapeHtml(c.query)}" />
+        <textarea id="search-input" class="field-input" rows="2" placeholder="Ask a question..." aria-label="Search query">${escapeHtml(searchError && searchDraft ? searchDraft : c.query)}</textarea>
         <button type="button" class="btn-primary" id="search-btn">Search</button>
       </div>
     </div>
@@ -976,21 +1284,10 @@ function renderChat(container: HTMLElement): void {
     const answer = $('#answer-panel') as HTMLElement | null
     if (answer) renderAnswerPanel(answer, c.results, c.query)
     const eff = $('#efficiency-panel') as HTMLElement | null
-    if (eff) renderEfficiency(eff, metrics)
+    if (eff) renderEfficiency(eff)
   }, 0)
 
-  // wire search input
-  const input = $('#search-input') as HTMLInputElement | null
-  const btn = $('#search-btn') as HTMLButtonElement | null
-  if (input) {
-    input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault()
-        doSearch()
-      }
-    })
-  }
-  if (btn) btn.addEventListener('click', doSearch)
+  wireChatSearch(container)
 
   $$('.btn-copy-url', container).forEach((el) => {
     el.addEventListener('click', () => {
@@ -1003,29 +1300,31 @@ function renderChat(container: HTMLElement): void {
 // ---------- Main render ----------
 
 function render(): void {
-  const roleSel = $('#role-selector')
   const history = $('#conversation-list')
   const analytics = $('#analytics-panel')
   const settings = $('#settings-panel')
 
-  if (roleSel) renderRoleSelector(roleSel)
   if (history) renderConversationList(history)
-  if (analytics) renderAnalytics(analytics)
-  if (settings) renderSettings(settings)
+  if (analytics) {
+    renderAnalytics(analytics)
+    analytics.style.display = activePanel === 'analytics' ? 'block' : 'none'
+  }
+  if (settings) {
+    renderSettings(settings)
+    settings.style.display = activePanel === 'settings' ? 'block' : 'none'
+  }
 
   const welcome = $('#welcome-screen')
   const chat = $('#chat-window')
   const panelHeader = $('#panel-header')
 
-  if (!activeId && activePanel === null) {
-    if (welcome) welcome.style.display = 'block'
-    if (chat) chat.style.display = 'none'
-  } else if (activePanel === 'chat') {
-    if (welcome) welcome.style.display = 'none'
-    if (chat) {
-      chat.style.display = 'block'
-      renderChat(chat)
-    }
+  if (welcome) {
+    welcome.style.display = activePanel === null ? 'block' : 'none'
+    if (activePanel === null) renderWelcome(welcome)
+  }
+  if (chat) {
+    chat.style.display = activePanel === 'chat' ? 'block' : 'none'
+    if (activePanel === 'chat') renderChat(chat)
   }
 
   if (panelHeader) {
@@ -1141,6 +1440,24 @@ function init(): void {
   `
 
   render()
+  void searchService
+    .health()
+    .then((health) => {
+      serviceHealth = health
+      serviceHealthError = null
+      $$('.research-provider').forEach((select) => {
+        ;(select as HTMLSelectElement).innerHTML = providerOptions()
+      })
+      const status = $('#service-health-status')
+      if (status)
+        status.textContent = `${health.tavilyConfigured ? 'Tavily is configured.' : 'Tavily is not configured.'} ${health.localIndexAvailable ? 'A local index is available.' : 'No local index is configured.'}`
+    })
+    .catch((error: unknown) => {
+      serviceHealthError =
+        error instanceof Error ? error.message : String(error)
+      const status = $('#service-health-status')
+      if (status) status.textContent = serviceHealthError
+    })
 
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'k') {
