@@ -72,7 +72,10 @@ test('mirror table projects only requested MIBenum values in query order', async
     query: 'MIBenum UTF-16LE UTF-16BE',
   })
   const { content } = await call('/open', { slice_id: outline[0].slice_id })
-  assert.equal(content, 'Name | MIBenum\nUTF-16LE | 1014\nUTF-16BE | 1013')
+  assert.equal(
+    content,
+    '| Name | MIBenum |\n| --- | --- |\n| UTF-16LE | 1014 |\n| UTF-16BE | 1013 |',
+  )
 })
 test('a genuine correction remains readable but later embedded instructions are quarantined', () => {
   const doc = extract(

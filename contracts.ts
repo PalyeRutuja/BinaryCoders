@@ -56,6 +56,7 @@ export interface ExtractedDocument {
   slices: EvidenceSlice[]
   anchored?: Set<string>
   subject: string
+  documentTitle?: string
   catalog?: string
   indexed?: boolean
   reference?: boolean
@@ -106,7 +107,13 @@ export type EngineRunner = (
   path: string | undefined,
   body: EngineRequest,
   signal?: AbortSignal,
+  trace?: EngineTraceContext,
 ) => Promise<EngineReply>
+
+export interface EngineTraceContext {
+  branch?: string
+  candidateUrls?: string[]
+}
 
 export interface EngineOptions {
   transport?: (

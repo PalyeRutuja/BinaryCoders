@@ -1,6 +1,6 @@
 // Synthetic sites only. Values and opinions below are fictional.
 import test, { after } from 'node:test'
-import { engineServer } from './http.ts'
+import { engineServer, isAllowedLocalRequest } from './http.ts'
 import { once } from 'node:events'
 const servers = []
 const stats: Record<string, Array<{ bytes: number; ms: number }>> = {}
@@ -24,6 +24,22 @@ after(async () => {
 })
 import assert from 'node:assert/strict'
 import { createEngine } from './engine.ts'
+
+test('same-origin browser requests remain local while cross-origin requests are blocked', () => {
+  assert.equal(
+    isAllowedLocalRequest('127.0.0.1:8787', 'http://127.0.0.1:8787'),
+    true,
+  )
+  assert.equal(
+    isAllowedLocalRequest('localhost:8787', 'http://localhost:8787'),
+    true,
+  )
+  assert.equal(
+    isAllowedLocalRequest('127.0.0.1:8787', 'http://attacker.example'),
+    false,
+  )
+  assert.equal(isAllowedLocalRequest('127.0.0.1:8787', undefined), true)
+})
 
 const host = 'https://practice.invalid'
 function site(rows, pages, gated = false) {
@@ -64,9 +80,13 @@ function site(rows, pages, gated = false) {
     if (!address || typeof address === 'string')
       throw Error('Test server did not bind to a TCP port.')
     const post = async (route, body) => {
-      const response = await fetch('http://127.0.0.1:' + address.port + route, {
+      const endpoint = 'http://127.0.0.1:' + address.port + route
+      const response = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: new URL(endpoint).origin,
+        },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(20000),
       })

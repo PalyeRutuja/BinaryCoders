@@ -79,11 +79,11 @@ export function rank(
       'cost pricing rates fees billing free tier allowance million requests charges usd',
     ],
     [
-      /secur|compliance|infosec|appsec|secops|privacy|risk|trust|cyber/i,
+      /secur|compliance|infosec|appsec|secops|ciso|dpo|\bsoc\b|privacy|risk|trust|cyber/i,
       'isolation sandbox vulnerabilities patches encryption kms key vmm virtual machine monitor container boundary',
     ],
     [
-      /engineer|developer|architect|infra|devops|sre|platform|backend|runtime|\bops\b|operations?/i,
+      /engineer|developer|architect|infra|devops|sre|platform|backend|runtime|tech(?:nical)?\s+lead|\bcto\b|\bops\b|operations?/i,
       'technical runtime resource limits memory cpu vcpu mb gib mib allocation quotas',
     ],
     [
@@ -99,9 +99,14 @@ export function rank(
       'training community classes teaching lessons education workshop culinary student curriculum',
     ],
   ]
-  for (const [re, extra] of roleIntents)
-    if (re.test(role || '')) intent += ' ' + extra
+  const matchedRoleIntents = roleIntents.filter(([re]) => re.test(role || ''))
+  for (const [, extra] of matchedRoleIntents) intent += ' ' + extra
   const roles = words(intent)
+  const genericRoleTerms = new Set(roleWords)
+  const queryAnchors: string[] =
+    String(query || '').match(
+      /\b(?:[a-z]{1,12}[-_.]?\d+(?:[-_.][a-z0-9]+)*|\d+(?:\.\d+){1,3})\b/gi,
+    ) || []
   const versions = (s) =>
     [...String(s).matchAll(/\bv?(\d+\.\d+(?:\.\d+)?)\b/gi)].map((m) => m[1])
   const requested = versions(query)
@@ -131,8 +136,9 @@ export function rank(
       const snippet = clean(
         row.content || row.snippet || row.description,
       ).slice(0, 1200)
-      const text = title + ' ' + snippet + ' ' + u.pathname
-      const date = dateOf(row.date || row.published_date || row.updated_at)
+      const dateValue = row.date || row.published_date || row.updated_at
+      const text = [title, snippet, u.pathname, dateValue].filter(Boolean).join(' ')
+      const date = dateOf(dateValue)
       const age = date ? (Date.now() - Date.parse(date)) / 86400000 : null
       if (
         freshness &&
@@ -164,7 +170,34 @@ export function rank(
         ),
       )
       const terms = words(text)
-      const match = overlap(roles, terms)
+      const matchesQueryTerm = (term: string) =>
+        terms.has(term) ||
+        (term.length > 3 &&
+          (terms.has(term + 's') || terms.has(term + 'es')))
+      const relevance =
+        [...q].filter(matchesQueryTerm).length /
+        Math.max(1, q.size)
+      const textTokens = clean(text).toLowerCase().match(/[a-z0-9]+/g) || []
+      const identifierMatch = queryAnchors.some((anchor) => {
+        const expected = anchor.toLowerCase().replace(/[^a-z0-9]/g, '')
+        for (let start = 0; start < textTokens.length; start++) {
+          let combined = ''
+          for (
+            let end = start;
+            end < Math.min(textTokens.length, start + 4);
+            end++
+          ) {
+            combined += textTokens[end]
+            if (combined === expected) return true
+            if (combined.length >= expected.length) break
+          }
+        }
+        return false
+      })
+      const match = matchedRoleIntents.length ? overlap(roles, terms) : 0
+      const genericRoleMatch = matchedRoleIntents.length
+        ? 0
+        : overlap(genericRoleTerms, terms)
       const audienceRules: Array<[RegExp, RegExp]> = [
         [
           /disaster|relief|humanitarian|emergency|ngo|nonprofit|shelter/i,
@@ -179,7 +212,7 @@ export function rank(
           /\b(?:teaching|classrooms?|cooking class(?:es)?|cooking courses?|culinary|training|lessons?|education|workshops?|students?|curriculum|instructors?|educators?|learners?|participants?|nutrition|knife skills|recipes?|hands-on|demonstrations?|(?<!world[- ])class(?:es)?)\b/i,
         ],
         [
-          /secur|compliance|infosec|appsec|secops|privacy|risk|trust|cyber/i,
+          /secur|compliance|infosec|appsec|secops|ciso|dpo|\bsoc\b|privacy|risk|trust|cyber/i,
           /isolation|vulnerability|sandbox|v8|encrypt|kms|managed key|at rest|vmm|virtual machine monitor|boundary|cordons|securing/i,
         ],
         [
@@ -187,13 +220,36 @@ export function rank(
           /billing|pricing|charge|fees|free tier|requests? (?:free )?per month|million requests|gb-second|vcpu-second|minimum charge/i,
         ],
         [
-          /engineer|developer|architect|infra|devops|sre|platform|backend|runtime|\bops\b|operations?/i,
+          /engineer|developer|architect|infra|devops|sre|platform|backend|runtime|tech(?:nical)?\s+lead|\bcto\b|\bops\b|operations?/i,
           /memory|cpu|vcpu|runtime|limits|quotas|allocation|mib|gib|\bmb\b|\bgb\b/i,
         ],
       ]
       const audience = audienceRules.find(([pattern]) =>
         pattern.test(role || ''),
       )?.[1]
+      const audienceHits = audience
+        ? new Set(
+            text.toLowerCase().match(new RegExp(audience.source, 'gi')) || [],
+          ).size
+        : 0
+      const relatedKitchenTopic =
+        /\b(?:food trucks?|mobile food service|mobile catering|mass feeding)\b/i.test(
+          text,
+        )
+      const roleScopedRelevance =
+        /\bkitchens?\b/i.test(query) &&
+        audience?.test(text) &&
+        relatedKitchenTopic
+      const sparseRolePassage = audienceHits >= 2 && words(title).size < 3
+      const hasDescriptiveResult = words(title).size >= 3 || snippet.length >= 30
+      if (
+        !relevance &&
+        !identifierMatch &&
+        !roleScopedRelevance &&
+        !sparseRolePassage &&
+        hasDescriptiveResult
+      )
+        continue
       const audienceScore = audience
         ? (audience.test(title) ? 3 : 0) + (audience.test(text) ? 1.5 : 0)
         : 0
@@ -221,11 +277,10 @@ export function rank(
             pat.test(text) &&
             !specPattern.test(text),
         )
-      const relevance = overlap(q, terms)
       const topicMatch =
         role &&
         q.size > 1 &&
-        [...q].every((w) => terms.has(w) || terms.has(w + 's'))
+        [...q].every(matchesQueryTerm)
       const primary =
         /\b(court opinion|judgment|statute|safety notice|official bulletin|ruling)\b/i.test(
           text,
@@ -371,7 +426,11 @@ export function rank(
         applicability(text, target) +
         (primary && relevance > 0 ? 1.15 : 0) +
         (experiment && evidence && relevance > 0 ? 2.35 : 0) -
-        (q.size && !relevance ? 3 : 0) -
+        (q.size && !relevance
+          ? q.size >= 2 && audienceHits < 2
+            ? 10
+            : 3
+          : 0) -
         (hostile.test(text) ? 2.5 : 0) -
         (/\b(commentary|listicle|top ten|top 10|affiliate)\b/i.test(text)
           ? 0.6
@@ -380,7 +439,11 @@ export function rank(
         relevance +
         trust +
         6 * match +
-        (role && overlap(words(role), terms) > 0 ? 1 : 0) +
+        (matchedRoleIntents.length
+          ? role && overlap(words(role), terms) > 0
+            ? 1
+            : 0
+          : 2 * relevance * genericRoleMatch) +
         (measured && experiment ? 1.2 : 0) +
         (date && age >= 0 ? 0.25 / (1 + age / 365) : freshness ? -0.4 : 0)
       const safeSnippet =
