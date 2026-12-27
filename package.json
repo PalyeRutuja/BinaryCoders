@@ -7,6 +7,7 @@
   },
   "scripts": {
     "start": "npm run build:frontend && tsx server.ts",
+    "start:server": "tsx server.ts",
     "test": "tsx --test --test-concurrency=1 engine.test.ts hard.test.ts mixed.test.ts offline.test.ts practice.test.ts real-index.test.ts retrieval.test.ts research.test.ts variants.test.ts",
     "typecheck": "tsc --noEmit",
     "setup": "tsx setup.ts",

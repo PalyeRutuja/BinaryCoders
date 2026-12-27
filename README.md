@@ -98,7 +98,11 @@ Keep participant details and private run handles out of logs and source control.
 
 ## Configuration
 
-- `PORT`: loopback port; defaults to `8787`.
+- `PORT`: server port; Render supplies it in production and local default is `8787`.
+- `HOST`: optional bind host; local default is `127.0.0.1`, production default is `0.0.0.0`.
+- `APP_ORIGINS`: optional comma-separated HTTPS origins for custom production domains; Render's `RENDER_EXTERNAL_URL` is allowed automatically.
+- `RESEARCH_RATE_LIMIT_PER_HOUR`: production-wide research limit per process; defaults to `30`.
+- `API_RATE_LIMIT_PER_MINUTE`: production retrieval limit per process; defaults to `120`.
 - `SEARCH_INDEX`: optional JSON index file.
 - `SEARCH_ENRICH=1`: preview eligible same-origin public results.
 - `SEARCH_METRICS=1`: print endpoint counts and warning codes.
@@ -193,6 +197,26 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8787/research" -Method Post -ContentTyp
 Use `mode = "local-index"` to use `SEARCH_INDEX` instead of Tavily. Local results retain their `local-index` provenance; fictional `.example` index entries are explicitly warned about. Both modes still require the configured LLM provider to synthesize an answer.
 
 Automated provider tests use mocked HTTP responses. A successful mock test does not confirm that your account's API keys, model access, quotas, or current provider availability work; run a live query only after configuring your own keys.
+
+## Render deployment
+
+Deploy this as a **Web Service**, not a Static Site. Push the production changes to GitHub first, then in Render select **New + → Web Service**, connect the repository and branch, and use:
+
+| Setting | Value |
+| --- | --- |
+| Root Directory | `.` when `package.json` is at the repository root |
+| Runtime | Node |
+| Build Command | `npm ci --include=dev && npm run build:frontend` |
+| Start Command | `npm run start:server` |
+| Health Check Path | `/health` |
+
+In **Environment**, add `NODE_ENV=production`, `TAVILY_ENABLED=true`, `TAVILY_API_KEY`, `LLM_PROVIDER` (`gemini` or `groq`), and the corresponding provider key and model (`GEMINI_API_KEY`/`GEMINI_MODEL` or `GROQ_API_KEY`/`GROQ_MODEL`). Add optional `LLM_FALLBACK_PROVIDER` if desired. Enter secret values directly in Render; do not upload `.env` or commit it. Render supplies `PORT` and `RENDER_EXTERNAL_URL`; the server binds to `0.0.0.0` in production. For a custom domain, add its exact HTTPS origin to `APP_ORIGINS` as a comma-separated value.
+
+The production API accepts same-origin requests for the Render URL and configured custom domains. Research is capped at 30 requests per hour per running process by default; retrieval endpoints are capped at 120 requests per minute. Override these with `RESEARCH_RATE_LIMIT_PER_HOUR` and `API_RATE_LIMIT_PER_MINUTE`. These in-memory global limits reset on restart and apply per process/instance; they are a demo safeguard, not account-level authentication. Set provider-side spending limits as well.
+
+If `SEARCH_INDEX` is set, its JSON file must be present in the deployed repository at that path. Generated files under `.local/` are ignored by Git; don’t point Render to a local-only file. Live web research can run without a local index.
+
+After deployment, open the Render URL and confirm `/health` returns `ok: true`, then submit a live-web query. A free service may start slowly after idle time. If deployment fails, check Render’s build and runtime logs before changing provider keys.
 
 ## Development
 

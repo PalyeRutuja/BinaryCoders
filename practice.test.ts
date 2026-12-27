@@ -1,6 +1,11 @@
 // Synthetic sites only. Values and opinions below are fictional.
 import test, { after } from 'node:test'
-import { engineServer, isAllowedLocalRequest } from './http.ts'
+import {
+  FixedWindowRateLimiter,
+  engineServer,
+  isAllowedLocalRequest,
+  isAllowedProductionRequest,
+} from './http.ts'
 import { once } from 'node:events'
 const servers = []
 const stats: Record<string, Array<{ bytes: number; ms: number }>> = {}
@@ -39,6 +44,61 @@ test('same-origin browser requests remain local while cross-origin requests are 
     false,
   )
   assert.equal(isAllowedLocalRequest('127.0.0.1:8787', undefined), true)
+})
+
+test('production API access requires the deployed HTTPS origin and matching host', () => {
+  const origins = ['https://binary-engine.onrender.com']
+  assert.equal(
+    isAllowedProductionRequest(
+      'binary-engine.onrender.com',
+      'https://binary-engine.onrender.com',
+      origins,
+    ),
+    true,
+  )
+  assert.equal(
+    isAllowedProductionRequest(
+      'binary-engine.onrender.com',
+      'https://attacker.example',
+      origins,
+    ),
+    false,
+  )
+  assert.equal(
+    isAllowedProductionRequest(
+      'attacker.example',
+      'https://binary-engine.onrender.com',
+      origins,
+    ),
+    false,
+  )
+  assert.equal(
+    isAllowedProductionRequest(
+      'binary-engine.onrender.com',
+      undefined,
+      origins,
+      false,
+    ),
+    true,
+  )
+  assert.equal(
+    isAllowedProductionRequest(
+      'binary-engine.onrender.com',
+      undefined,
+      origins,
+    ),
+    false,
+  )
+})
+
+test('production rate limiter rejects excess requests until its window resets', () => {
+  const limiter = new FixedWindowRateLimiter()
+  assert.equal(limiter.consume('research', 2, 1000, 0).allowed, true)
+  assert.equal(limiter.consume('research', 2, 1000, 100).allowed, true)
+  const limited = limiter.consume('research', 2, 1000, 999)
+  assert.equal(limited.allowed, false)
+  assert.equal(limited.retryAfterSeconds, 1)
+  assert.equal(limiter.consume('research', 2, 1000, 1000).allowed, true)
 })
 
 const host = 'https://practice.invalid'

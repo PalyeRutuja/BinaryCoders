@@ -32,6 +32,72 @@ export function isAllowedLocalRequest(
   }
 }
 
+export function isAllowedProductionRequest(
+  hostHeader: string | undefined,
+  originHeader: string | undefined,
+  allowedOrigins: readonly string[],
+  requireOrigin = true,
+): boolean {
+  if (!hostHeader || !allowedOrigins.length) return false
+
+  let requestHost: string
+  try {
+    requestHost = new URL(`https://${hostHeader}`).host
+  } catch {
+    return false
+  }
+
+  const matchingOrigin = allowedOrigins
+    .map((value) => {
+      try {
+        const origin = new URL(value)
+        return origin.protocol === 'https:' ? origin.origin : ''
+      } catch {
+        return ''
+      }
+    })
+    .find((origin) => {
+      if (!origin) return false
+      return new URL(origin).host === requestHost
+    })
+  if (!matchingOrigin) return false
+  if (!originHeader) return !requireOrigin
+
+  try {
+    const origin = new URL(originHeader)
+    return origin.protocol === 'https:' && origin.origin === matchingOrigin
+  } catch {
+    return false
+  }
+}
+
+export class FixedWindowRateLimiter {
+  private readonly buckets = new Map<
+    string,
+    { count: number; resetAt: number }
+  >()
+
+  consume(
+    key: string,
+    limit: number,
+    windowMs: number,
+    now = Date.now(),
+  ): { allowed: boolean; retryAfterSeconds: number } {
+    const bucket = this.buckets.get(key)
+    if (!bucket || now >= bucket.resetAt) {
+      this.buckets.set(key, { count: 1, resetAt: now + windowMs })
+      return { allowed: true, retryAfterSeconds: 0 }
+    }
+    if (bucket.count >= limit)
+      return {
+        allowed: false,
+        retryAfterSeconds: Math.max(1, Math.ceil((bucket.resetAt - now) / 1000)),
+      }
+    bucket.count++
+    return { allowed: true, retryAfterSeconds: 0 }
+  }
+}
+
 function redactText(value: string) {
   return value
     .replace(/\b(cookie|set-cookie)\s*[:=][^\r\n]*/gi, '$1=[REDACTED]')

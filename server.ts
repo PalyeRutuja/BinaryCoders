@@ -1,14 +1,58 @@
 import { createEngine } from './engine.ts'
-import { isAllowedLocalRequest } from './http.ts'
+import {
+  FixedWindowRateLimiter,
+  isAllowedLocalRequest,
+  isAllowedProductionRequest,
+} from './http.ts'
 import { readFileSync, statSync, createReadStream, existsSync } from 'node:fs'
 import { join, extname } from 'node:path'
 import { createServer, IncomingMessage, ServerResponse } from 'node:http'
 import type { EngineReply } from './contracts.ts'
 import { ResearchError, ResearchService } from './research.ts'
 
-if (existsSync('.env')) process.loadEnvFile('.env')
+if (
+  process.env.NODE_ENV !== 'production' &&
+  !process.env.RENDER_EXTERNAL_URL &&
+  existsSync('.env')
+)
+  process.loadEnvFile('.env')
 
 type JsonResponse = ServerResponse
+
+const isProduction =
+  process.env.NODE_ENV === 'production' ||
+  Boolean(process.env.RENDER_EXTERNAL_URL)
+const productionOrigins = [
+  process.env.RENDER_EXTERNAL_URL,
+  ...(process.env.APP_ORIGINS || '').split(','),
+]
+  .map((origin) => origin?.trim())
+  .filter((origin): origin is string => Boolean(origin))
+const productionRateLimiter = new FixedWindowRateLimiter()
+
+function configuredLimit(name: string, fallback: number, maximum: number) {
+  const raw = process.env[name]?.trim()
+  if (!raw) return fallback
+  const value = Number(raw)
+  if (!Number.isInteger(value) || value < 1 || value > maximum)
+    throw new Error(`${name} must be an integer between 1 and ${maximum}.`)
+  return value
+}
+
+const researchRequestsPerHour = configuredLimit(
+  'RESEARCH_RATE_LIMIT_PER_HOUR',
+  30,
+  1000,
+)
+const apiRequestsPerMinute = configuredLimit(
+  'API_RATE_LIMIT_PER_MINUTE',
+  120,
+  10000,
+)
+if (isProduction && !productionOrigins.length)
+  throw new Error(
+    'Production requires RENDER_EXTERNAL_URL or APP_ORIGINS to allow the deployed site origin.',
+  )
 
 const indexPath = process.env.SEARCH_INDEX
 const index = indexPath ? JSON.parse(readFileSync(indexPath, 'utf8')) : []
@@ -24,6 +68,8 @@ console.log(
 const run = createEngine({ index })
 const research = new ResearchService(process.env, { index })
 const port = Number(process.env.PORT || 8787)
+const host =
+  process.env.HOST || (isProduction ? '0.0.0.0' : '127.0.0.1')
 const PUBLIC_DIR = join(process.cwd(), 'public')
 
 const mime: Record<string, string> = {
@@ -54,14 +100,24 @@ function sendFile(req: IncomingMessage, res: ServerResponse, filePath: string) {
   res.writeHead(200, {
     'content-type': mime[ext] || 'application/octet-stream',
     'cache-control': 'no-cache',
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'strict-origin-when-cross-origin',
+    'x-frame-options': 'DENY',
   })
   createReadStream(filePath).pipe(res)
 }
 
-function sendJson(res: ServerResponse, status: number, data: unknown) {
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  data: unknown,
+  extraHeaders: Record<string, string> = {},
+) {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    ...extraHeaders,
   })
   res.end(JSON.stringify(data))
 }
@@ -82,7 +138,36 @@ async function readJson(req: IncomingMessage, maxBytes = 131072) {
 }
 
 function allowedApiRequest(req: IncomingMessage) {
-  return isAllowedLocalRequest(req.headers.host, req.headers.origin)
+  if (!isProduction)
+    return isAllowedLocalRequest(req.headers.host, req.headers.origin)
+  return isAllowedProductionRequest(
+    req.headers.host,
+    req.headers.origin,
+    productionOrigins,
+    req.method !== 'GET',
+  )
+}
+
+function enforceRateLimit(
+  res: ServerResponse,
+  key: string,
+  limit: number,
+  windowMs: number,
+): boolean {
+  const result = productionRateLimiter.consume(key, limit, windowMs)
+  if (result.allowed) return true
+  sendJson(
+    res,
+    429,
+    {
+      error: {
+        code: 'rate_limited',
+        message: 'This demo has reached its request limit. Please try again later.',
+      },
+    },
+    { 'retry-after': String(result.retryAfterSeconds) },
+  )
+  return false
 }
 
 async function handleResearch(req: IncomingMessage, res: ServerResponse) {
@@ -96,6 +181,16 @@ async function handleResearch(req: IncomingMessage, res: ServerResponse) {
     })
     return
   }
+  if (
+    isProduction &&
+    !enforceRateLimit(
+      res,
+      'research',
+      researchRequestsPerHour,
+      60 * 60 * 1000,
+    )
+  )
+    return
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 90000)
   req.on('aborted', () => controller.abort())
@@ -146,17 +241,29 @@ async function handleResearch(req: IncomingMessage, res: ServerResponse) {
 }
 
 async function handleJson(req: IncomingMessage, res: any) {
-  // Preserve backend security guards from original engineServer:
-  // POST only, no Origin header, localhost/127.0.0.1 host, application/json content-type.
   if (
     req.method !== 'POST' ||
-    !isAllowedLocalRequest(req.headers.host, req.headers.origin) ||
+    !allowedApiRequest(req) ||
     !req.headers['content-type']?.startsWith('application/json')
   ) {
-    res.writeHead(200, { 'content-type': 'application/json' })
+    res.writeHead(isProduction ? 403 : 200, {
+      'content-type': 'application/json',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+    })
     res.end(JSON.stringify({ error: { code: 'blocked', message: 'Request blocked.' } }))
     return
   }
+  if (
+    isProduction &&
+    !enforceRateLimit(
+      res,
+      'engine-api',
+      apiRequestsPerMinute,
+      60 * 1000,
+    )
+  )
+    return
   const chunks: Buffer[] = []
   let size = 0
   for await (const chunk of req) {
@@ -251,8 +358,10 @@ const server = createServer(async (req, res) => {
     }
     return
   }
-  // All non-GET requests go to the JSON search engine (localhost-only, no Origin header).
+  // All non-GET requests go to the JSON search engine.
   await handleJson(req, res)
 })
 
-server.listen(port, '127.0.0.1', () => console.log('Listening on 127.0.0.1:' + port))
+server.listen(port, host, () =>
+  console.log(`Listening on ${host}:${port}`),
+)
