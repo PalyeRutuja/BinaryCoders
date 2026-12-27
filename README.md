@@ -1,6 +1,8 @@
 # Binary Engine
 
-Binary Engine is a local agent-search service. It ranks sources, extracts stable evidence slices, and serves them through the `agent-search/1` HTTP contract. It can use a local index or a caller-provided search URL; optional public search is disabled by default.
+Binary Engine is a local agent-search service. It ranks sources, extracts stable evidence slices, and serves them through the `agent-search/1` HTTP contract. It can use a local index or a caller-provided search URL; optional public search is disabled by default. Pipe-delimited table evidence returned by `/open` uses a Markdown header and separator row; incomplete pipe-delimited content is returned as pipe-free text.
+
+The benchmark endpoints stay retrieval-only. A separate `/research` endpoint can search Tavily, extract and rank evidence, and synthesize a cited answer with Gemini or Groq. Its web mode never uses the fictional `demo.json` records as live sources.
 
 This package is an authorized TypeScript port of an existing implementation. The external benchmark protocol and event identifiers remain unchanged where required for compatibility.
 
@@ -30,9 +32,10 @@ npm test
 `MODE=check` only exercises `/find`, `/inspect`, and `/open` locally; it does not run the 55 hosted benchmark tasks. To get the task-progress and score output shown in your screenshot, use `MODE=practice` with the official runner below.
 
 The demo index contains fictional documents and is for local checks only:
+when using `demo.json` in the browser, search for `Freight cutoff`.
 
 ```powershell
-$env:ENGINE_CMD = "npx tsx server.ts"
+$env:ENGINE_CMD = "npm start"
 $env:PORT = "8787"
 $env:MODE = "check"
 $env:SEARCH_INDEX = "demo.json"
@@ -40,7 +43,9 @@ $env:QUERY = "Freight cutoff"
 & "C:\Program Files\Git\bin\bash.exe" --noprofile --norc -c 'export PATH="/usr/bin:/c/PROGRA~1/nodejs:$PATH"; bash .local/run-benchmark.sh'
 ```
 
-The runner starts the server, exercises `/find`, `/inspect`, and `/open`, then exits. For direct local use, start the server in one terminal:
+The runner starts the server, exercises `/find`, `/inspect`, and `/open`, then exits. `npm start` builds the TypeScript frontend bundle and serves it together with the API. Open `http://127.0.0.1:8787` in your browser. The UI calls `/find`, `/inspect`, and `/open` on that same origin.
+
+For direct local use, start the server in one terminal:
 
 ```powershell
 $env:SEARCH_INDEX = "demo.json"
@@ -82,7 +87,7 @@ $env:TEAM_NAME = "YOUR_TEAM_NAME"
 $env:EMAIL = "YOUR_EMAIL"
 $env:MODE = "practice"
 $env:ENGINE_NAME = "Binary Engine"
-$env:ENGINE_CMD = "npx tsx server.ts"
+$env:ENGINE_CMD = "npm start"
 $env:PORT = "8787"
 $env:SEARCH_INDEX = ".local/public.json"
 $env:SEARCH_ENRICH = "1"
@@ -97,8 +102,97 @@ Keep participant details and private run handles out of logs and source control.
 - `SEARCH_INDEX`: optional JSON index file.
 - `SEARCH_ENRICH=1`: preview eligible same-origin public results.
 - `SEARCH_METRICS=1`: print endpoint counts and warning codes.
+- `SEARCH_TRACE=1`: append sanitized request, retrieval-branch, candidate, result, warning, and error details to `.local/trace.jsonl`. `/inspect` and `/open` response text is truncated to 4,000 characters; `.local/` is gitignored.
 - `BROWSER_CHANNEL`: browser channel used for dynamic rendering (`msedge` by default).
-- `TAVILY_ENABLED=true`: opt in to public search, with `TAVILY_API_KEY` and exact allowlisted queries in `PUBLIC_QUERIES`. Keep keys local and never forward account data or private benchmark queries.
+- `TAVILY_ENABLED=true`: enable Tavily for `/research`; set `TAVILY_API_KEY` in `.env`. This endpoint accepts arbitrary questions and does not use `PUBLIC_QUERIES`.
+- `PUBLIC_QUERIES`: remains an exact-query allowlist for the existing optional public-search fallback used by `/find`; it does not constrain `/research`.
+
+## Live web research and RAG
+
+Create the project-root `.env` from `.env.example` if needed, then edit it locally. The file is ignored by Git:
+
+```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+notepad .env
+```
+
+Set one active provider and its key and model ID. For example, configure Gemini:
+
+```dotenv
+TAVILY_ENABLED=true
+TAVILY_API_KEY=your_tavily_key
+LLM_PROVIDER=gemini
+GEMINI_API_KEY=your_gemini_key
+GEMINI_MODEL=your_current_gemini_model_id
+```
+
+Or configure Groq:
+
+```dotenv
+TAVILY_ENABLED=true
+TAVILY_API_KEY=your_tavily_key
+LLM_PROVIDER=groq
+GROQ_API_KEY=your_groq_key
+GROQ_MODEL=your_current_groq_model_id
+```
+
+Use model IDs currently available to your account; the application deliberately does not pin a possibly stale model name. See [Gemini models](https://ai.google.dev/gemini-api/docs/models) and [Groq models](https://console.groq.com/docs/models). If both providers are configured, the UI can select either. Keys stay in the server process and are never returned by `/health` or sent to the browser. Do not commit or paste keys into source files.
+
+Chunking and retrieval can be adjusted in `.env`: `RAG_CHUNK_SIZE` (default 1200 characters), `RAG_CHUNK_OVERLAP` (default 180 characters), `RAG_CONTEXT_TOKEN_BUDGET` (default 6000 estimated tokens), and `RAG_TOP_K` (default 8). `RESEARCH_LLM_TIMEOUT_MS` controls each Gemini/Groq request (default 25000 ms; accepted range 5000–60000 ms), so stalled model calls fail sooner than the previous 45-second wait. Context and source-attribution counts are returned with each result.
+
+If both providers are configured, the other provider is tried automatically after a model timeout. Set `LLM_FALLBACK_PROVIDER=groq` or `LLM_FALLBACK_PROVIDER=gemini` to choose the fallback explicitly. A successful fallback is identified in the answer warning and usage data; it may incur a second provider request and its associated cost. If only one provider is configured, upstream timeouts return HTTP 504 with an actionable message.
+
+Successful research responses are cached in server memory for up to five minutes (maximum 50 entries), keyed by query, mode, role, provider/model, and RAG settings. Repeating a request during that window avoids Tavily and LLM calls; concurrent identical requests share the same work. Failures are never cached. Cached responses are labeled in the UI, and **Refresh from sources** bypasses the cache. The cache is cleared when the server restarts.
+
+`LLM_PRICING_JSON` is optional. To show cost, provide a JSON pricing table keyed by `provider/model`, containing current input/output prices per million tokens, an HTTPS pricing source, and a `YYYY-MM-DD` `lastUpdated` date. Its shape is:
+
+```json
+{"currency":"USD","source":"https://provider.example/pricing","lastUpdated":"YYYY-MM-DD","models":{"gemini/EXACT_MODEL_ID":{"inputPerMillion":0,"outputPerMillion":0}}}
+```
+
+Replace the example URL, model ID, date, and zero values with current provider pricing; no prices are built in. If pricing is absent or the selected model has no entry, cost is shown as unavailable. When token usage came from a count API or estimate rather than the generation response's reported usage, the UI labels the cost as estimated. Usage statistics are kept in memory for the current server process only.
+
+Start the app from the project root:
+
+```powershell
+npm ci --ignore-scripts
+npm run typecheck
+npm test
+$env:SEARCH_INDEX = ".local/public.json"
+npm start
+```
+
+Open `http://127.0.0.1:8787`, enter a question, select a configured provider, and choose **Research live web** or **Research local index**. **Search local index** continues to use only the benchmark-compatible retrieval flow.
+
+The live endpoint keeps the original query and can add a small number of comparison/aspect subqueries. It uses Tavily `/search`, deduplicates and ranks public HTTP(S) sources, then calls `/extract` for selected pages. Extracted sections and tables are split into bounded chunks, ranked against the original question, and selected within the configured context budget. The selected chunk text, source IDs, source titles, and URLs are sent to the chosen LLM. The server removes citations that do not match returned source IDs and resolves valid IDs to source URLs. Tavily errors are explicit; no demo-index fallback is used in web mode.
+
+The research response includes retrieved chunks, source metadata, Tavily API-call counts, provider/model, citations, and only images/tables/charts returned or extracted from the selected sources. Charts are generated only from numeric table rows. Provider-reported prompt/completion usage is preferred; Gemini's token-count endpoint is used if its response has no usage metadata, while other missing usage is clearly marked as an estimate. Cost is calculated only from the optional configured pricing table, separately from Tavily API calls.
+
+Research API:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/find` | Existing benchmark-compatible source retrieval |
+| `POST` | `/inspect` | Existing evidence outline |
+| `POST` | `/open` | Existing evidence extraction |
+| `POST` | `/research` | Live Tavily or local-index RAG answer; optional `forceRefresh: true` bypasses the response cache |
+| `GET` | `/health` | Provider/index configuration status; no keys returned |
+| `GET` | `/usage` | Current-process token, cost, latency, search, and chunk totals |
+
+Example long-query request from PowerShell:
+
+```powershell
+$body = @{
+  query = "Compare the latest electric vehicle battery technologies, their energy density, charging speed, and costs."
+  mode = "web"
+  role = "research"
+} | ConvertTo-Json -Compress
+Invoke-RestMethod -Uri "http://127.0.0.1:8787/research" -Method Post -ContentType "application/json" -Body $body
+```
+
+Use `mode = "local-index"` to use `SEARCH_INDEX` instead of Tavily. Local results retain their `local-index` provenance; fictional `.example` index entries are explicitly warned about. Both modes still require the configured LLM provider to synthesize an answer.
+
+Automated provider tests use mocked HTTP responses. A successful mock test does not confirm that your account's API keys, model access, quotas, or current provider availability work; run a live query only after configuring your own keys.
 
 ## Development
 

@@ -6,11 +6,12 @@
     "node": ">=22"
   },
   "scripts": {
-    "start": "tsx server.ts",
-    "test": "tsx --test --test-concurrency=1 engine.test.ts hard.test.ts mixed.test.ts offline.test.ts practice.test.ts retrieval.test.ts variants.test.ts",
+    "start": "npm run build:frontend && tsx server.ts",
+    "test": "tsx --test --test-concurrency=1 engine.test.ts hard.test.ts mixed.test.ts offline.test.ts practice.test.ts real-index.test.ts retrieval.test.ts research.test.ts variants.test.ts",
     "typecheck": "tsc --noEmit",
     "setup": "tsx setup.ts",
     "build:index": "tsx build-index.ts",
+    "build:frontend": "esbuild public/app/app.ts --bundle --format=iife --platform=browser --target=es2022 --outfile=public/app.js",
     "evidence-check": "tsx evidence-check.ts",
     "rehearse": "tsx rehearse.ts"
   },
@@ -22,6 +23,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.19.3",
+    "esbuild": "^0.28.2",
     "prettier": "^3.10.3",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3"
